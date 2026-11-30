@@ -352,6 +352,183 @@ try {
     assert.ok(!keys.some((k) => k.pool_id === poolB));
     assert.equal((await api('/admin/api/pools')).json.pools.length, 1);
   });
+
+  // ===================== non-OpenAI formats =====================
+  const ssePost = async (path, key, body, extraHeaders = {}) => {
+    const res = await fetch(GW + path, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', authorization: `Bearer ${key}`, ...extraHeaders },
+      body: JSON.stringify(body),
+    });
+    const text = await res.text();
+    const events = text.split('\n').filter((l) => l.startsWith('data: ')).map((l) => l.slice(6));
+    return { res, text, done: events.includes('[DONE]'), chunks: events.filter((e) => e !== '[DONE]').map((e) => JSON.parse(e)) };
+  };
+  const joinContent = (chunks) => chunks.map((c) => c.choices?.[0]?.delta?.content ?? '').join('');
+  const weatherTool = [{
+    type: 'function',
+    function: { name: 'get_weather', description: 'cuaca kota', parameters: { type: 'object', properties: { kota: { type: 'string' } }, required: ['kota'], additionalProperties: false } },
+  }];
+  const ids = {};
+
+  await step('19. buat pool anthropic, gemini, generic (auth default per format + validasi)', async () => {
+    const bad = await api('/admin/api/pools', { method: 'POST', body: { slug: 'x', base_url: 'http://x/v1', api_format: 'cohere' } });
+    assert.equal(bad.status, 400);
+    const noName = await api('/admin/api/pools', { method: 'POST', body: { slug: 'x', base_url: 'http://x/v1', auth_style: 'header' } });
+    assert.equal(noName.status, 400);
+    const mk = async (body, keys) => {
+      const r = await api('/admin/api/pools', { method: 'POST', body });
+      assert.equal(r.status, 200, r.text);
+      await api(`/admin/api/pools/${r.json.id}/keys`, { method: 'POST', body: { keys } });
+      return r.json.id;
+    };
+    ids.claude = await mk({ slug: 'claude', name: 'Claude', api_format: 'anthropic', base_url: `http://127.0.0.1:${MOCK_PORT}/anth/v1` }, 'sk-ant-unauth-1\nsk-ant-warm-2');
+    ids.gem = await mk({ slug: 'gem', name: 'Gemini', api_format: 'gemini', base_url: `http://127.0.0.1:${MOCK_PORT}/gem/v1beta` }, 'gk-unauth-1\ngk-warm-2');
+    ids.ctx = await mk({ slug: 'ctx', name: 'Context', api_format: 'generic', base_url: `http://127.0.0.1:${MOCK_PORT}/ctx/v1`, auth_style: 'query', auth_name: 'api_key' }, 'ck-exhaust-1\nck-ok-2');
+    const c = (await api(`/admin/api/pools/${ids.claude}`)).json;
+    assert.equal(c.api_format, 'anthropic');
+    assert.equal(c.auth_style, 'header');
+    assert.equal(c.auth_name, 'x-api-key');
+    const g = (await api(`/admin/api/pools/${ids.gem}`)).json;
+    assert.equal(g.auth_name, 'x-goog-api-key');
+    assert.equal((await api(`/admin/api/pools/${ids.ctx}`)).json.supports_models, false);
+  });
+
+  await step('20. anthropic: chat OpenAI → Messages API (system, merge user, stop, usage+cache), key mati di-skip', async () => {
+    const r = await api('/v1/chat/completions', {
+      method: 'POST', auth: gwKey,
+      body: {
+        model: 'claude/claude-uji-1', max_tokens: 77, stop: 'XX',
+        messages: [{ role: 'system', content: 'Kamu asisten' }, { role: 'user', content: 'halo' }, { role: 'user', content: [{ type: 'text', text: ' claude' }] }],
+      },
+    });
+    assert.equal(r.status, 200, r.text);
+    assert.equal(r.headers.get('x-zro-pool'), 'claude');
+    assert.equal(r.json.object, 'chat.completion');
+    assert.equal(r.json.choices[0].message.content, 'anthropic|claude-uji-1|sys=Kamu asisten|n=1|max=77|stop=XX|last=halo claude');
+    assert.equal(r.json.choices[0].finish_reason, 'stop');
+    assert.equal(r.json.usage.prompt_tokens, 90);
+    assert.equal(r.json.usage.prompt_tokens_details.cached_tokens, 40);
+    assert.equal(r.json.usage.completion_tokens, 10);
+    const keys = (await api(`/admin/api/pools/${ids.claude}/keys`)).json.keys;
+    assert.equal(keys.find((k) => k.key_masked.endsWith('it-1') || k.label === '' && k.key_masked.startsWith('sk-a') && k.status === 'dead')?.status, 'dead');
+  });
+
+  await step('21. anthropic: streaming diterjemahkan ke chunk OpenAI + usage (include_usage)', async () => {
+    const s = await ssePost('/p/claude/v1/chat/completions', gwKey, {
+      model: 'claude-uji-2', stream: true, stream_options: { include_usage: true }, messages: [{ role: 'user', content: 'stream dong' }],
+    });
+    assert.equal(s.res.status, 200);
+    assert.ok(s.done, 'tidak ada [DONE]');
+    assert.equal(s.chunks[0].choices[0].delta.role, 'assistant');
+    assert.equal(joinContent(s.chunks), 'anthropic|claude-uji-2|sys=|n=1|max=4096|stop=|last=stream dong');
+    assert.ok(s.chunks.some((c) => c.choices?.[0]?.finish_reason === 'stop'));
+    const u = s.chunks.at(-1).usage;
+    assert.ok(u && u.prompt_tokens === 90 && u.completion_tokens === 10, JSON.stringify(u));
+  });
+
+  await step('22. anthropic: tool calling (non-stream, stream, kirim balik hasil tool)', async () => {
+    const r = await api('/v1/chat/completions', { method: 'POST', auth: gwKey, body: { model: 'claude/claude-uji-1', tools: weatherTool, tool_choice: 'auto', messages: [{ role: 'user', content: 'cuaca jakarta?' }] } });
+    assert.equal(r.status, 200, r.text);
+    const msg = r.json.choices[0].message;
+    assert.equal(r.json.choices[0].finish_reason, 'tool_calls');
+    assert.equal(msg.tool_calls[0].function.name, 'get_weather');
+    assert.deepEqual(JSON.parse(msg.tool_calls[0].function.arguments), { kota: 'Jakarta' });
+    const r2 = await api('/v1/chat/completions', {
+      method: 'POST', auth: gwKey,
+      body: { model: 'claude/claude-uji-1', tools: weatherTool, messages: [
+        { role: 'user', content: 'cuaca jakarta?' },
+        { role: 'assistant', content: null, tool_calls: msg.tool_calls },
+        { role: 'tool', tool_call_id: msg.tool_calls[0].id, content: 'cerah' },
+      ] },
+    });
+    assert.equal(r2.status, 200, r2.text);
+    assert.equal(r2.json.choices[0].message.content, `hasil tool: [tool_result ${msg.tool_calls[0].id}: cerah]`);
+    const s = await ssePost('/v1/chat/completions', gwKey, { model: 'claude/claude-uji-1', stream: true, tools: weatherTool, messages: [{ role: 'user', content: 'cuaca?' }] });
+    const tc = s.chunks.flatMap((c) => c.choices?.[0]?.delta?.tool_calls ?? []);
+    assert.equal(tc[0].function.name, 'get_weather');
+    assert.equal(tc.map((t) => t.function.arguments).join(''), '{"kota":"Jakarta"}');
+    assert.ok(s.chunks.some((c) => c.choices?.[0]?.finish_reason === 'tool_calls'));
+  });
+
+  await step('23. anthropic: /v1/messages native passthrough (x-api-key) + error 400 jadi format OpenAI', async () => {
+    const res = await fetch(`${GW}/p/claude/v1/messages`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'x-api-key': gwKey, 'anthropic-version': '2023-06-01' },
+      body: JSON.stringify({ model: 'claude-uji-1', max_tokens: 20, messages: [{ role: 'user', content: 'native' }] }),
+    });
+    const j = await res.json();
+    assert.equal(res.status, 200, JSON.stringify(j));
+    assert.equal(j.type, 'message');
+    assert.ok(j.content[0].text.endsWith('last=native'));
+    const bad = await api('/v1/chat/completions', { method: 'POST', auth: gwKey, body: { model: 'claude/claude-bad', messages: [{ role: 'user', content: 'x' }] } });
+    assert.equal(bad.status, 400);
+    assert.match(bad.json.error.message, /does not exist/);
+  });
+
+  await step('24. gemini: auto-routing dari daftar model + terjemahan (system, config, usage), 400 "API key not valid" = key mati', async () => {
+    const r = await api('/v1/chat/completions', {
+      method: 'POST', auth: gwKey,
+      body: { model: 'gemini-uji-flash', max_tokens: 33, temperature: 0.5, messages: [{ role: 'system', content: 'S' }, { role: 'user', content: 'halo gem' }] },
+    });
+    assert.equal(r.status, 200, r.text);
+    assert.equal(r.headers.get('x-zro-pool'), 'gem');
+    assert.equal(r.json.choices[0].message.content, 'gemini|gemini-uji-flash|sys=S|n=1|max=33|temp=0.5|last=halo gem');
+    assert.equal(r.json.usage.prompt_tokens, 60);
+    assert.equal(r.json.usage.prompt_tokens_details.cached_tokens, 30);
+    const keys = (await api(`/admin/api/pools/${ids.gem}/keys`)).json.keys;
+    assert.equal(keys.filter((k) => k.status === "dead").length, 1, `gk-unauth harus dead: ${JSON.stringify(keys.map((k) => [k.key_masked, k.status, k.last_error, k.total_requests]))}`);
+  });
+
+  await step('25. gemini: streaming + tool calling bolak-balik', async () => {
+    const s = await ssePost('/v1/chat/completions', gwKey, { model: 'gem/gemini-uji-pro', stream: true, stream_options: { include_usage: true }, messages: [{ role: 'user', content: 'alir' }] });
+    assert.equal(s.res.status, 200);
+    assert.ok(s.done);
+    assert.equal(joinContent(s.chunks), 'gemini|gemini-uji-pro|sys=|n=1|max=|temp=|last=alir');
+    assert.equal(s.chunks.at(-1).usage.completion_tokens, 12);
+    const r = await api('/v1/chat/completions', { method: 'POST', auth: gwKey, body: { model: 'gem/gemini-uji-pro', tools: weatherTool, messages: [{ role: 'user', content: 'cuaca bandung' }] } });
+    assert.equal(r.status, 200, r.text);
+    const tc = r.json.choices[0].message.tool_calls;
+    assert.equal(r.json.choices[0].finish_reason, 'tool_calls');
+    assert.equal(tc[0].function.name, 'get_weather');
+    const r2 = await api('/v1/chat/completions', {
+      method: 'POST', auth: gwKey,
+      body: { model: 'gem/gemini-uji-pro', tools: weatherTool, messages: [
+        { role: 'user', content: 'cuaca bandung' },
+        { role: 'assistant', content: null, tool_calls: tc },
+        { role: 'tool', tool_call_id: tc[0].id, content: '{"suhu":24}' },
+      ] },
+    });
+    assert.equal(r2.status, 200, r2.text);
+    assert.equal(r2.json.choices[0].message.content, 'hasil tool: get_weather={"suhu":24}');
+  });
+
+  await step('26. gemini: endpoint native generateContent (key di ?key=) diteruskan apa adanya', async () => {
+    const res = await fetch(`${GW}/v1/models/gem%2Fgemini-uji-pro:generateContent?key=${gwKey}`, {
+      method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ contents: [{ role: 'user', parts: [{ text: 'asli' }] }] }),
+    });
+    const j = await res.json();
+    assert.equal(res.status, 200, JSON.stringify(j));
+    assert.ok(j.candidates[0].content.parts[0].text.endsWith('last=asli'));
+    assert.equal(j.modelVersion, 'gemini-uji-pro');
+  });
+
+  await step('27. generic: passthrough REST + auth query param + failover 402, tanpa model', async () => {
+    const r = await api('/p/ctx/v1/search?q=halo', { auth: gwKey });
+    assert.equal(r.status, 200, r.text);
+    assert.equal(r.json.query, 'halo');
+    assert.equal(r.json.served_by, 'ok-2');
+    const keys = (await api(`/admin/api/pools/${ids.ctx}/keys`)).json.keys;
+    assert.equal(keys.find((k) => k.status === 'cooldown')?.last_error.includes('402'), true);
+    const models = (await api('/v1/models', { auth: gwKey })).json.data.map((m) => m.id);
+    assert.ok(models.includes('claude/claude-uji-1') && models.includes('gem/gemini-uji-flash'), models.join(','));
+    assert.ok(!models.some((m) => m.startsWith('ctx/')));
+    const refresh = await api(`/admin/api/pools/${ids.ctx}/models/refresh`, { method: 'POST' });
+    assert.equal(refresh.status, 502);
+    const st = (await api(`/admin/api/stats?pool_id=${ids.claude}`)).json;
+    assert.ok(st.last24h.requests >= 5 && st.last24h.cached_tokens > 0, JSON.stringify(st.last24h));
+  });
 } finally {
   for (const p of children) {
     p.kill('SIGTERM');

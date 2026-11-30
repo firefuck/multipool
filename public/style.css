@@ -553,3 +553,9 @@ textarea { resize: vertical; }
   .nav-btn { white-space: nowrap; padding: 6px 12px; }
   .main { padding: 16px; }
 }
+
+.auth-row { display: flex; gap: 8px; }
+.auth-row select { flex: 0 0 auto; width: auto; }
+.auth-row input { flex: 1; min-width: 0; }
+.auth-row input[hidden] { display: none !important; }
+.badge.violet { background: rgba(167, 139, 250, 0.16); color: #c4b5fd; }

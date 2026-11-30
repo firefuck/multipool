@@ -20,7 +20,7 @@ Bahasa UI dashboard: **Indonesia**. Komentar kode: Inggris ringkas.
 | LOG_LEVEL | info | Log level pino |
 
 ## Semantik inti
-- **Pool** (tabel `pools`): `slug` (`^[a-z0-9][a-z0-9_-]{0,39}$`, bukan `v1/admin/api/healthz`), `name`, `base_url` (termasuk path versi, mis. `https://openrouter.ai/api/v1`; target = base_url + bagian path setelah `/v1`), `auth_style` (`bearer` | `x-api-key`), `enabled`, `routing_mode`, `queue_timeout_ms`, `failback`, `model_patterns` (glob `*`/`?`, per baris/koma, case-insensitive), cache daftar model. Semua setting routing di bawah berlaku **per pool**. Key upstream, sesi affinity (hash termasuk pool id), dan `request_log` terikat ke pool (`pool_id`).
+- **Pool** (tabel `pools`): `slug` (`^[a-z0-9][a-z0-9_-]{0,39}$`, bukan `v1/admin/api/healthz`), `name`, `base_url` (termasuk path versi, mis. `https://openrouter.ai/api/v1`; target = base_url + bagian path setelah `/v1`), `api_format` (`openai` | `anthropic` | `gemini` | `generic`), `auth_style` (`bearer` | `header` | `query`) + `auth_name` (nama header / query param; default per format: anthropic `header x-api-key`, gemini `header x-goog-api-key`, lainnya `bearer`), `enabled`, `routing_mode`, `queue_timeout_ms`, `failback`, `model_patterns` (glob `*`/`?`, per baris/koma, case-insensitive), cache daftar model. Semua setting routing di bawah berlaku **per pool**. Key upstream, sesi affinity (hash termasuk pool id), dan `request_log` terikat ke pool (`pool_id`).
 - **Routing mode** (per pool `routing_mode`): `affinity` (default) | `no_rotate` | `round_robin`.
   - `affinity`: hash sesi (sha256 dari `model` + `messages[0]` (biasanya system) + isi pesan non-system pertama, max 2000 char) dipin ke satu key upstream; kalau key pin lagi cooldown/penuh → pilih key eligible lain & re-pin. Sesi idle > 24 jam di-prune.
   - `no_rotate`: pakai key dengan id terkecil yang eligible (primary). Failover ke berikutnya kalau error. Setting `failback` (default `true`): otomatis balik ke primary setelah cooldown habis; kalau `false`, tetap di key pengganti sampai key itu error.
@@ -45,6 +45,15 @@ Bahasa UI dashboard: **Indonesia**. Komentar kode: Inggris ringkas.
 - Auth: `Authorization: Bearer zrp_...` (atau `x-api-key: zrp_...`), cek enabled.
 - Error JSON client: 401 key invalid; 403 beda pool; 429 `{error:{message, type:"rate_limit_error"}}` (antrean timeout); 502 semua upstream gagal.
 
+## Format API (lib/adapters.js)
+- `openai`: passthrough.
+- `anthropic`: `POST …/chat/completions` → `POST {base}/messages` + header `anthropic-version: 2023-06-01` (klien boleh override). system/developer → `system`; turn berurutan dengan role sama digabung; `tool` → `tool_result`; `assistant.tool_calls` → `tool_use`; `image_url` (data: atau URL) → `image`; `max_tokens`/`max_completion_tokens` (default 4096), `stop` → `stop_sequences`, `tools`/`tool_choice`. Response & SSE (`message_start`, `content_block_*`, `message_delta`, `message_stop`) → format OpenAI; `stop_reason` → `finish_reason`; usage: `prompt_tokens` = input + cache_read + cache_creation, `cached_tokens` = cache_read. Chunk usage dikirim kalau `stream_options.include_usage`.
+- `gemini`: `POST …/chat/completions` → `{base}/models/{model}:generateContent` atau `:streamGenerateContent?alt=sse`. system → `systemInstruction`; `assistant` → role `model`; `tool` → `functionResponse` (nama dari tool_call sebelumnya); `generationConfig` dari temperature/top_p/top_k/max_tokens/stop/n/response_format; schema tool dibersihkan dari `additionalProperties`/`$schema`. 400 berisi "API key not valid" = key mati (failover).
+- `generic`: passthrough, tidak ikut auto-routing by model/daftar model; hanya via `/p/{slug}`, prefix `slug/`, atau pool default.
+- Error non-failover dari request yang diterjemahkan → `{error:{message, type, code}}` dengan status asli.
+- Daftar model: openai `GET /models`, anthropic `GET /models?limit=1000`, gemini `GET /models?pageSize=1000` (prefix `models/` dibuang). Refresh mencoba sampai 3 key; key yang gagal karena auth/limit ditandai seperti request biasa.
+- Gateway key diterima dari `Authorization: Bearer`, `x-api-key`, `x-goog-api-key`, atau query `key`/`api_key`; query gateway key dibuang sebelum ke upstream.
+
 ## Admin API (semua JSON)
 Auth: cookie `zrp_admin` (dashboard) **atau** `Authorization: Bearer zra_...` (token admin). Kecuali `login`/`logout`, semua butuh salah satunya (401 kalau tidak). Gateway key `zrp_` tidak berlaku di sini.
 
@@ -52,8 +61,8 @@ Auth: cookie `zrp_admin` (dashboard) **atau** `Authorization: Bearer zra_...` (t
 - `POST /admin/api/logout`, `GET /admin/api/session` → `{user}`, `POST /admin/api/password` `{old_password, new_password}` (min 4).
 - Token admin: `GET /admin/api/tokens` → `{tokens:[{id, token_hint, name, last_used_at, created_at}]}` (token hanya disimpan sebagai sha256); `POST /admin/api/tokens` `{name}` → `{id, token}` (`zra_`+48hex, tampil sekali); `DELETE /admin/api/tokens/:id`.
 - Pool:
-  - `GET /admin/api/pools` → `{pools:[{id, slug, name, base_url, auth_style, enabled, routing_mode, queue_timeout_ms, failback, model_patterns, models, models_cached_at, is_default, created_at, live, last24h, cache_hit_rate_24h}]}`
-  - `POST /admin/api/pools` `{slug, base_url, name?, auth_style?, routing_mode?, queue_timeout_ms?, failback?, model_patterns?, enabled?}` → `{id, slug}` (pool pertama otomatis jadi default)
+  - `GET /admin/api/pools` → `{pools:[{id, slug, name, base_url, api_format, auth_style, auth_name, supports_models, enabled, routing_mode, queue_timeout_ms, failback, model_patterns, models, models_cached_at, is_default, created_at, live, last24h, cache_hit_rate_24h}]}`
+  - `POST /admin/api/pools` `{slug, base_url, name?, api_format?, auth_style?, auth_name?, routing_mode?, queue_timeout_ms?, failback?, model_patterns?, enabled?}` → `{id, slug}` (pool pertama otomatis jadi default; ganti `api_format` tanpa `auth_style` → auth default format itu)
   - `GET|PATCH|DELETE /admin/api/pools/:id` (DELETE ikut menghapus key upstream & gateway key khusus pool itu)
   - `POST /admin/api/pools/:id/models/refresh` → `{models}` (502 kalau upstream gagal)
   - `GET /admin/api/pools/:id/stats` (bentuk sama dengan `/stats`)
@@ -77,6 +86,8 @@ Auth: cookie `zrp_admin` (dashboard) **atau** `Authorization: Bearer zra_...` (t
 ```
 
 ## Migrasi dari v1
+Database v2.0 → v2.1: kolom `api_format` (default `openai`) & `auth_name` ditambah; `auth_style = 'x-api-key'` → `header` + `x-api-key`.
+
 Database v1 (tanpa kolom `pool_id`) dimigrasi otomatis saat start: kolom ditambah, semua key/log lama → pool id 1 (`zro`, base URL dari `ZRO_BASE_URL`, routing dari settings lama), gateway key lama tetap khusus pool 1.
 
 ## Static dashboard

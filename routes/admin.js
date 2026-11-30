@@ -9,11 +9,13 @@ import {
 } from '../lib/auth.js';
 import { pools } from '../lib/pool.js';
 import { VERSION, refreshModels, cachedModels } from '../lib/proxy.js';
+import { API_FORMATS, AUTH_STYLES, FORMAT_AUTH_DEFAULTS, usesModels } from '../lib/adapters.js';
 
 const publicDir = join(dirname(fileURLToPath(import.meta.url)), '..', 'public');
 
 const ROUTING_MODES = new Set(['affinity', 'no_rotate', 'round_robin']);
-const AUTH_STYLES = new Set(['bearer', 'x-api-key']);
+const HEADER_NAME_RE = /^[A-Za-z0-9-]{1,64}$/;
+const PARAM_NAME_RE = /^[A-Za-z0-9_.-]{1,64}$/;
 const SLUG_RE = /^[a-z0-9][a-z0-9_-]{0,39}$/;
 const RESERVED_SLUGS = new Set(['v1', 'admin', 'api', 'healthz']);
 const maskKey = (k) => (k.length <= 8 ? k : `${k.slice(0, 4)}...${k.slice(-4)}`);
@@ -74,7 +76,10 @@ function poolView(p, last24h) {
     slug: c.slug,
     name: c.name,
     base_url: c.base_url,
+    api_format: c.api_format,
     auth_style: c.auth_style,
+    auth_name: c.auth_name,
+    supports_models: usesModels(c),
     enabled: c.enabled,
     routing_mode: c.routing_mode,
     queue_timeout_ms: c.queue_timeout_ms,
@@ -99,10 +104,11 @@ function per24hByPool() {
 /** Validate + normalize pool fields. `base` = existing row for PATCH. Returns {data} | {error}. */
 function poolInput(b, base = null) {
   const out = base
-    ? { slug: base.slug, name: base.name, base_url: base.base_url, auth_style: base.auth_style, enabled: base.enabled ? 1 : 0,
+    ? { slug: base.slug, name: base.name, base_url: base.base_url, api_format: base.api_format, auth_style: base.auth_style,
+        auth_name: base.auth_name, enabled: base.enabled ? 1 : 0,
         routing_mode: base.routing_mode, queue_timeout_ms: base.queue_timeout_ms, failback: base.failback ? 1 : 0,
         model_patterns: base.model_patterns }
-    : { slug: '', name: '', base_url: '', auth_style: 'bearer', enabled: 1, routing_mode: 'affinity', queue_timeout_ms: 30000,
+    : { slug: '', name: '', base_url: '', api_format: 'openai', auth_style: 'bearer', auth_name: '', enabled: 1, routing_mode: 'affinity', queue_timeout_ms: 30000,
         failback: 1, model_patterns: '' };
 
   if (b.slug != null) out.slug = String(b.slug).trim().toLowerCase();
@@ -119,9 +125,24 @@ function poolInput(b, base = null) {
   }
   if (!out.base_url) return { error: 'base_url wajib, mis. https://openrouter.ai/api/v1' };
 
+  if (b.api_format != null) {
+    if (!API_FORMATS.includes(b.api_format)) return { error: `api_format: ${API_FORMATS.join(' | ')}` };
+    // switching format without explicit auth → that format's usual auth
+    if (b.api_format !== out.api_format && b.auth_style == null) Object.assign(out, FORMAT_AUTH_DEFAULTS[b.api_format]);
+    out.api_format = b.api_format;
+  }
   if (b.auth_style != null) {
-    if (!AUTH_STYLES.has(b.auth_style)) return { error: 'auth_style: bearer | x-api-key' };
-    out.auth_style = b.auth_style;
+    let style = b.auth_style;
+    if (style === 'x-api-key') { style = 'header'; out.auth_name = 'x-api-key'; } // v2.0 value
+    if (!AUTH_STYLES.includes(style)) return { error: `auth_style: ${AUTH_STYLES.join(' | ')}` };
+    out.auth_style = style;
+    if (style === 'bearer') out.auth_name = '';
+  }
+  if (b.auth_name != null && out.auth_style !== 'bearer') out.auth_name = String(b.auth_name).trim();
+  if (out.auth_style === 'header' && !HEADER_NAME_RE.test(out.auth_name)) return { error: 'auth_name: nama header wajib, mis. x-api-key' };
+  if (out.auth_style === 'query' && !PARAM_NAME_RE.test(out.auth_name)) return { error: 'auth_name: nama query param wajib, mis. key' };
+  if (out.auth_style === 'header' && ['host', 'content-length', 'content-type', 'cookie'].includes(out.auth_name.toLowerCase())) {
+    return { error: `auth_name "${out.auth_name}" tidak boleh dipakai` };
   }
   if (b.routing_mode != null) {
     if (!ROUTING_MODES.has(b.routing_mode)) return { error: 'routing_mode tidak valid' };
