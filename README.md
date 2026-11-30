@@ -6,7 +6,7 @@
 
 ## 🧩 Multi-Pool (v2)
 
-Sejak v2, satu instance zro-pool bisa menampung **banyak pool sekaligus** (mis. 10 pool: Zro, OpenRouter, Groq, DeepSeek, Gemini, ...), semuanya diatur dari **satu dashboard**. Tiap pool punya **base URL, key upstream, routing mode, antrean, dan statistik sendiri**. Semua provider harus **OpenAI-compatible**.
+Sejak v2, satu instance zro-pool bisa menampung **banyak pool sekaligus** (mis. 10 pool: Zro, OpenRouter, Groq, DeepSeek, Gemini, ...), semuanya diatur dari **satu dashboard**. Tiap pool punya **base URL, format API, key upstream, routing mode, antrean, dan statistik sendiri**.
 
 | Endpoint | Siapa | Masuk ke pool |
 |---|---|---|
@@ -34,6 +34,34 @@ curl http://localhost:3600/v1/chat/completions -H "Authorization: Bearer zrp_MAS
   -H "Content-Type: application/json" \
   -d '{"model":"openrouter/openai/gpt-4o-mini","messages":[{"role":"user","content":"halo"}]}'
 ```
+
+## 🔀 Provider Non-OpenAI (v2.1)
+
+Tiap pool punya **format API** sendiri:
+
+| `api_format` | Contoh | Yang terjadi |
+|---|---|---|
+| `openai` (default) | Zro, OpenRouter, Groq, DeepSeek, ... | Request diteruskan apa adanya |
+| `anthropic` | `https://api.anthropic.com/v1` | `POST /chat/completions` (format OpenAI) **diterjemahkan** ke Messages API dan balik lagi, termasuk **streaming**, **tool calling**, gambar, dan usage + cache. Path lain (mis. `/messages` native untuk Claude Code / SDK Anthropic) diteruskan apa adanya |
+| `gemini` | `https://generativelanguage.googleapis.com/v1beta` | `POST /chat/completions` diterjemahkan ke `models/{m}:generateContent` / `:streamGenerateContent`, termasuk streaming & tool calling. Endpoint native (`/models/{m}:generateContent`) juga bisa |
+| `generic` | Context.dev `https://api.context.dev/v1`, API REST lain | Passthrough murni + rotasi & failover key (402/429/401/5xx). Tanpa daftar model, panggil via `/p/{slug}/v1/<path>` |
+
+**Auth key upstream** per pool (`auth_style` + `auth_name`): `bearer` (`Authorization: Bearer`), `header` (header custom, mis. `x-api-key`, `x-goog-api-key`), atau `query` (mis. `?key=`). Kalau tidak diisi, dipilih otomatis sesuai format.
+
+Klien juga boleh mengirim gateway key dengan cara native SDK: `x-api-key: zrp_...` (SDK Anthropic), `x-goog-api-key: zrp_...` atau `?key=zrp_...` (SDK Gemini). Gateway key tidak pernah diteruskan ke upstream.
+
+```bash
+# satu klien OpenAI, tiga provider berbeda (master key)
+curl http://localhost:3600/v1/chat/completions -H "Authorization: Bearer zrp_MASTER" -H "Content-Type: application/json" \
+  -d '{"model":"claude/claude-sonnet-4-5","messages":[{"role":"user","content":"halo"}]}'
+curl http://localhost:3600/v1/chat/completions -H "Authorization: Bearer zrp_MASTER" -H "Content-Type: application/json" \
+  -d '{"model":"gemini/gemini-2.5-flash","stream":true,"messages":[{"role":"user","content":"halo"}]}'
+
+# pool generic (Context.dev)
+curl "http://localhost:3600/p/context/v1/scrape?url=https://example.com" -H "Authorization: Bearer zrp_MASTER"
+```
+
+Fitur yang **tidak** diterjemahkan: `n > 1` untuk Anthropic, `logprobs`, audio, dan endpoint selain chat (`/embeddings`, `/images`, ...) — untuk itu pakai pool `openai` atau endpoint native provider.
 
 ## ✨ Fitur
 
@@ -177,7 +205,7 @@ Definisi **eligible**: enabled, status tidak `dead`, tidak sedang cooldown, dan 
 npm test
 ```
 
-Suite e2e ini **spawn mock upstream sendiri** (`test/mock-upstream.js`, pure `node:http`) plus instance server sungguhan — **tanpa key asli, tanpa internet**. Skenario mencakup: login, bulk add, distribusi request, 429/401 handling (cooldown & dead), streaming SSE + pencatatan usage, antrean saat concurrency penuh, ganti mode routing, ganti password, `/healthz`, plus multi-pool: pool kedua, key khusus pool (403 ke pool lain), auto-routing master key (prefix/pola/daftar model/default), `/v1/models` gabungan, token admin `zra_`, stats per pool, nonaktif & hapus pool. Exit code `0` = semua pass.
+Suite e2e ini **spawn mock upstream sendiri** (`test/mock-upstream.js`, pure `node:http`) plus instance server sungguhan — **tanpa key asli, tanpa internet**. Skenario mencakup: login, bulk add, distribusi request, 429/401 handling (cooldown & dead), streaming SSE + pencatatan usage, antrean saat concurrency penuh, ganti mode routing, ganti password, `/healthz`, plus multi-pool: pool kedua, key khusus pool (403 ke pool lain), auto-routing master key (prefix/pola/daftar model/default), `/v1/models` gabungan, token admin `zra_`, stats per pool, nonaktif & hapus pool, plus non-OpenAI: terjemahan Anthropic & Gemini (non-stream, streaming, tool calling bolak-balik, usage/cache, error), passthrough native (`/messages`, `generateContent`), key Gemini mati via 400, dan pool generic dengan auth query param + failover 402. Exit code `0` = semua pass.
 
 ## 🔐 Keamanan & Catatan
 

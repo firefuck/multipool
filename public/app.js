@@ -18,19 +18,33 @@ const state = {
   ep: { gwId: null, pool: 'auto' },
 };
 
+// [id, label, base_url, api_format, auth_style, auth_name]
 const PRESETS = [
-  ['custom', 'Custom…', ''],
-  ['zro', 'Zro (moonmath)', 'https://zro.moonmath.ai/v1'],
-  ['openrouter', 'OpenRouter', 'https://openrouter.ai/api/v1'],
-  ['groq', 'Groq', 'https://api.groq.com/openai/v1'],
-  ['openai', 'OpenAI', 'https://api.openai.com/v1'],
-  ['deepseek', 'DeepSeek', 'https://api.deepseek.com/v1'],
-  ['gemini', 'Google Gemini (OpenAI-compat)', 'https://generativelanguage.googleapis.com/v1beta/openai'],
-  ['mistral', 'Mistral', 'https://api.mistral.ai/v1'],
-  ['together', 'Together AI', 'https://api.together.xyz/v1'],
-  ['cerebras', 'Cerebras', 'https://api.cerebras.ai/v1'],
-  ['fireworks', 'Fireworks', 'https://api.fireworks.ai/inference/v1'],
+  ['custom', 'Custom…', '', 'openai', 'bearer', ''],
+  ['zro', 'Zro (moonmath)', 'https://zro.moonmath.ai/v1', 'openai', 'bearer', ''],
+  ['openrouter', 'OpenRouter', 'https://openrouter.ai/api/v1', 'openai', 'bearer', ''],
+  ['groq', 'Groq', 'https://api.groq.com/openai/v1', 'openai', 'bearer', ''],
+  ['openai', 'OpenAI', 'https://api.openai.com/v1', 'openai', 'bearer', ''],
+  ['deepseek', 'DeepSeek', 'https://api.deepseek.com/v1', 'openai', 'bearer', ''],
+  ['mistral', 'Mistral', 'https://api.mistral.ai/v1', 'openai', 'bearer', ''],
+  ['together', 'Together AI', 'https://api.together.xyz/v1', 'openai', 'bearer', ''],
+  ['cerebras', 'Cerebras', 'https://api.cerebras.ai/v1', 'openai', 'bearer', ''],
+  ['fireworks', 'Fireworks', 'https://api.fireworks.ai/inference/v1', 'openai', 'bearer', ''],
+  ['anthropic', 'Anthropic Claude (native)', 'https://api.anthropic.com/v1', 'anthropic', 'header', 'x-api-key'],
+  ['gemini', 'Google Gemini (native)', 'https://generativelanguage.googleapis.com/v1beta', 'gemini', 'header', 'x-goog-api-key'],
+  ['gemini-oai', 'Google Gemini (OpenAI-compat)', 'https://generativelanguage.googleapis.com/v1beta/openai', 'openai', 'bearer', ''],
+  ['context', 'Context.dev (search & scrape)', 'https://api.context.dev/v1', 'generic', 'bearer', ''],
 ];
+
+const FORMATS = {
+  openai: ['OpenAI-compatible', 'Semua request diteruskan apa adanya.'],
+  anthropic: ['Anthropic (Messages API)', 'Klien OpenAI (/chat/completions) diterjemahkan otomatis ke /messages, termasuk streaming & tool calling. /messages native juga bisa.'],
+  gemini: ['Google Gemini (native)', 'Klien OpenAI (/chat/completions) diterjemahkan otomatis ke generateContent, termasuk streaming & tool calling. Endpoint native juga bisa.'],
+  generic: ['Generic REST (non-LLM)', 'Passthrough murni dengan rotasi & failover key, mis. API search/scrape. Tanpa daftar model; akses via /p/{slug}/v1/... atau prefix.'],
+};
+const FORMAT_AUTH = {
+  openai: ['bearer', ''], anthropic: ['header', 'x-api-key'], gemini: ['header', 'x-goog-api-key'], generic: ['bearer', ''],
+};
 
 const ROUTING_DESC = {
   affinity: 'Cache-Affinity — sesi nempel di satu key agar prompt cache panas (cache per-akun).',
@@ -40,7 +54,7 @@ const ROUTING_DESC = {
 
 const API_REF = [
   ['GET', '/admin/api/pools', 'Daftar pool + statistik 24 jam & live'],
-  ['POST', '/admin/api/pools', 'Buat pool {slug, name, base_url, auth_style, routing_mode, queue_timeout_ms, failback, model_patterns}'],
+  ['POST', '/admin/api/pools', 'Buat pool {slug, name, base_url, api_format: openai|anthropic|gemini|generic, auth_style: bearer|header|query, auth_name, routing_mode, queue_timeout_ms, failback, model_patterns}'],
   ['GET', '/admin/api/pools/:id', 'Detail satu pool'],
   ['PATCH', '/admin/api/pools/:id', 'Ubah pool (field sama seperti POST, + enabled)'],
   ['DELETE', '/admin/api/pools/:id', 'Hapus pool beserta key-nya'],
@@ -255,6 +269,7 @@ function keyPills(live) {
 function poolBadges(p) {
   return [
     p.enabled ? '<span class="badge green">aktif</span>' : '<span class="badge gray">nonaktif</span>',
+    p.api_format && p.api_format !== 'openai' ? `<span class="badge violet">${esc(p.api_format)}</span>` : '',
     p.is_default ? '<span class="badge blue">default</span>' : '',
   ].join(' ');
 }
@@ -477,10 +492,17 @@ function renderPoolHeader() {
   $('#pd-sub').textContent = `/p/${p.slug}/v1 → ${p.base_url}`;
   $('#pd-default-btn').hidden = p.is_default;
   $('#pd-toggle-btn').textContent = p.enabled ? 'Nonaktifkan' : 'Aktifkan';
+  $('#pd-models-btn').hidden = !p.supports_models;
   renderModels(p);
 }
 
 function renderModels(p) {
+  if (!p.supports_models) {
+    $('#pd-models-count').textContent = '';
+    $('#pd-models').innerHTML = `<div class="empty">Pool generic tidak memakai daftar model. Panggil lewat <span class="mono">/p/${esc(p.slug)}/v1/&lt;path&gt;</span>.</div>`;
+    $('#pd-models-at').textContent = '';
+    return;
+  }
   const list = p.models ?? [];
   $('#pd-models-count').textContent = `${list.length} model`;
   $('#pd-models').innerHTML = list.length
@@ -496,7 +518,11 @@ function fillPoolForm() {
   $('#pf-slug').value = p.slug;
   $('#pf-name').value = p.name;
   $('#pf-base').value = p.base_url;
-  $('#pf-auth').value = p.auth_style;
+  $('#pf-format').value = p.api_format || 'openai';
+  $('#pf-format-desc').textContent = FORMATS[p.api_format || 'openai']?.[1] ?? '';
+  $('#pf-auth').value = p.auth_style === 'x-api-key' ? 'header' : p.auth_style;
+  $('#pf-auth-name').value = p.auth_style === 'x-api-key' ? 'x-api-key' : p.auth_name || '';
+  syncAuthName('pf');
   $('#pf-timeout').value = String(p.queue_timeout_ms / 1000);
   $('#pf-routing').value = p.routing_mode;
   $('#routing-desc').textContent = ROUTING_DESC[p.routing_mode] ?? '';
@@ -615,9 +641,40 @@ function initNewPoolForm() {
   if (!sel.options.length) {
     sel.innerHTML = PRESETS.map(([id, label]) => `<option value="${id}">${esc(label)}</option>`).join('');
   }
+  applyFormat('pn', $('#pn-format').value || 'openai', false);
   $('#pn-err').classList.add('hidden');
   $('#pn-slug').focus();
 }
+
+function fillFormatSelects() {
+  const html = Object.entries(FORMATS).map(([k, [label]]) => `<option value="${k}">${esc(label)}</option>`).join('');
+  for (const id of ['#pn-format', '#pf-format']) if (!$(id).options.length) $(id).innerHTML = html;
+}
+
+/** Show the header/param name input only when the auth style needs one. */
+function syncAuthName(prefix) {
+  const style = $(`#${prefix}-auth`).value;
+  const input = $(`#${prefix}-auth-name`);
+  input.hidden = style === 'bearer';
+  input.placeholder = style === 'query' ? 'key' : 'x-api-key';
+}
+
+function applyFormat(prefix, fmt, setAuth = true) {
+  $(`#${prefix}-format`).value = fmt;
+  $(`#${prefix}-format-desc`).textContent = FORMATS[fmt]?.[1] ?? '';
+  if (setAuth) {
+    const [style, name] = FORMAT_AUTH[fmt] ?? ['bearer', ''];
+    $(`#${prefix}-auth`).value = style;
+    $(`#${prefix}-auth-name`).value = name;
+  }
+  syncAuthName(prefix);
+}
+
+const authBody = (prefix) => ({
+  api_format: $(`#${prefix}-format`).value,
+  auth_style: $(`#${prefix}-auth`).value,
+  auth_name: $(`#${prefix}-auth-name`).value.trim(),
+});
 
 /* ================= Key Gateway ================= */
 
@@ -718,6 +775,10 @@ function renderEndpoint() {
   let hint;
   if (!key) {
     hint = 'Buat gateway key dulu di tab "Key Gateway".';
+  } else if (target && target.api_format === 'generic') {
+    $('#ep-hint').textContent = `Pool generic "${target.name}": path apa pun di bawah Base URL diteruskan ke ${target.base_url}.`;
+    $('#ep-curl').textContent = `curl "${base}/search?q=halo" \\\n  -H "Authorization: Bearer ${key.key}"`;
+    return;
   } else if (target) {
     model = target.models?.[0] ?? model;
     hint = key.pool_id != null && key.pool_id !== target.id
@@ -924,12 +985,20 @@ document.addEventListener('change', (ev) => {
   } else if (el.id === 'ep-pool-select') {
     state.ep.pool = el.value === 'auto' ? 'auto' : Number(el.value);
     renderEndpoint();
+  } else if (el.dataset.formatFor) {
+    applyFormat(el.dataset.formatFor, el.value);
+  } else if (el.dataset.authFor) {
+    syncAuthName(el.dataset.authFor);
   } else if (el.id === 'pf-routing') {
     $('#routing-desc').textContent = ROUTING_DESC[el.value] ?? '';
   } else if (el.id === 'pn-preset') {
     const preset = PRESETS.find((p) => p[0] === el.value);
     if (preset && preset[0] !== 'custom') {
       $('#pn-base').value = preset[2];
+      applyFormat('pn', preset[3], false);
+      $('#pn-auth').value = preset[4];
+      $('#pn-auth-name').value = preset[5];
+      syncAuthName('pn');
       if (!$('#pn-slug').value || $('#pn-slug').dataset.auto === '1') {
         $('#pn-slug').value = preset[0];
         $('#pn-slug').dataset.auto = '1';
@@ -985,7 +1054,7 @@ $('#pool-new-form').addEventListener('submit', async (ev) => {
         slug: $('#pn-slug').value.trim().toLowerCase(),
         name: $('#pn-name').value.trim(),
         base_url: $('#pn-base').value.trim(),
-        auth_style: $('#pn-auth').value,
+        ...authBody('pn'),
         routing_mode: $('#pn-routing').value,
         model_patterns: $('#pn-patterns').value,
       },
@@ -993,6 +1062,7 @@ $('#pool-new-form').addEventListener('submit', async (ev) => {
     toast(`Pool "${r.slug}" dibuat — sekarang tambahkan key upstream`);
     form.reset();
     $('#pn-preset').value = 'custom';
+    applyFormat('pn', 'openai');
     await loadPools();
     selectPool(r.id);
     $('#add-keys-text').focus();
@@ -1020,7 +1090,7 @@ $('#pool-form').addEventListener('submit', async (ev) => {
     slug: $('#pf-slug').value.trim().toLowerCase(),
     name: $('#pf-name').value.trim(),
     base_url: $('#pf-base').value.trim(),
-    auth_style: $('#pf-auth').value,
+    ...authBody('pf'),
     routing_mode: $('#pf-routing').value,
     queue_timeout_ms: Math.round(seconds * 1000),
     failback: $('#pf-failback').checked,
@@ -1164,6 +1234,8 @@ $('#logout-btn').addEventListener('click', async () => {
 });
 
 /* ================= polling & tickers ================= */
+
+fillFormatSelects();
 
 function bootData() {
   loadSettings();

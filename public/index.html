@@ -113,7 +113,7 @@
           <label class="field">
             <span>Preset Provider</span>
             <select id="pn-preset"></select>
-            <div class="hint">Mengisi Base URL otomatis. Semua provider harus OpenAI-compatible.</div>
+            <div class="hint">Mengisi Base URL, format API, dan auth otomatis.</div>
           </label>
           <label class="field">
             <span>Slug (dipakai di URL &amp; prefix model)</span>
@@ -128,12 +128,21 @@
             <input id="pn-base" class="mono" placeholder="https://openrouter.ai/api/v1" spellcheck="false" required>
           </label>
           <label class="field">
-            <span>Header Auth Upstream</span>
-            <select id="pn-auth">
-              <option value="bearer">Authorization: Bearer (standar)</option>
-              <option value="x-api-key">x-api-key</option>
-            </select>
+            <span>Format API Upstream</span>
+            <select id="pn-format" data-format-for="pn"></select>
+            <div class="hint" id="pn-format-desc"></div>
           </label>
+          <div class="field auth-fields">
+            <span>Auth Key Upstream</span>
+            <div class="auth-row">
+              <select id="pn-auth" data-auth-for="pn">
+                <option value="bearer">Authorization: Bearer</option>
+                <option value="header">Header custom</option>
+                <option value="query">Query param</option>
+              </select>
+              <input id="pn-auth-name" class="mono" placeholder="x-api-key" spellcheck="false" maxlength="64" aria-label="Nama header / query param">
+            </div>
+          </div>
           <label class="field">
             <span>Routing Mode</span>
             <select id="pn-routing">
@@ -250,16 +259,25 @@
               </label>
               <div class="pool-form">
                 <label class="field">
-                  <span>Header Auth Upstream</span>
-                  <select id="pf-auth">
-                    <option value="bearer">Authorization: Bearer</option>
-                    <option value="x-api-key">x-api-key</option>
-                  </select>
+                  <span>Format API Upstream</span>
+                  <select id="pf-format" data-format-for="pf"></select>
                 </label>
                 <label class="field">
                   <span>Queue Timeout (detik)</span>
                   <input id="pf-timeout" type="number" min="1" max="300" step="0.5">
                 </label>
+              </div>
+              <div class="hint" id="pf-format-desc"></div>
+              <div class="field auth-fields">
+                <span>Auth Key Upstream</span>
+                <div class="auth-row">
+                  <select id="pf-auth" data-auth-for="pf">
+                    <option value="bearer">Authorization: Bearer</option>
+                    <option value="header">Header custom</option>
+                    <option value="query">Query param</option>
+                  </select>
+                  <input id="pf-auth-name" class="mono" placeholder="x-api-key" spellcheck="false" maxlength="64" aria-label="Nama header / query param">
+                </div>
               </div>
               <label class="field">
                 <span>Routing Mode</span>
@@ -285,7 +303,7 @@
           <div class="card">
             <div class="card-head">
               <div class="card-title">Model Tersedia <span id="pd-models-count" class="count-chip"></span></div>
-              <button class="btn small" type="button" data-action="pool-models-refresh">Ambil dari Upstream</button>
+              <button class="btn small" type="button" data-action="pool-models-refresh" id="pd-models-btn">Ambil dari Upstream</button>
             </div>
             <div id="pd-models" class="model-list"></div>
             <div id="pd-models-at" class="hint"></div>
