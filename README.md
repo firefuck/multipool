@@ -4,6 +4,37 @@
 
 > ⚠️ **Peringatan penting:** pooling / multi-akun key berpotensi melanggar Terms of Service Zro. Lihat bagian [Keamanan & Catatan](#-keamanan--catatan).
 
+## 🧩 Multi-Pool (v2)
+
+Sejak v2, satu instance zro-pool bisa menampung **banyak pool sekaligus** (mis. 10 pool: Zro, OpenRouter, Groq, DeepSeek, Gemini, ...), semuanya diatur dari **satu dashboard**. Tiap pool punya **base URL, key upstream, routing mode, antrean, dan statistik sendiri**. Semua provider harus **OpenAI-compatible**.
+
+| Endpoint | Siapa | Masuk ke pool |
+|---|---|---|
+| `/p/{slug}/v1/*` | master key, atau key pool itu | pool `{slug}` |
+| `/v1/*` + **key pool** | gateway key khusus satu pool | pool milik key itu |
+| `/v1/*` + **master key** | gateway key "semua pool" | otomatis dari `model`: ① prefix `slug/model` (prefix dibuang sebelum ke upstream) → ② pola model pool (`glm-*`) → ③ daftar model pool (`GET /models` upstream, cache 10 menit) → ④ pool default |
+
+- `GET /v1/models` dengan master key → gabungan semua pool, id berformat `slug/model` (langsung bisa dipakai).
+- Response sukses membawa header `x-zro-pool: {slug}` supaya kelihatan pool mana yang melayani.
+- **REST API admin** (`/admin/api/*`) bisa dipakai tanpa dashboard pakai **token admin** `zra_...` (`Authorization: Bearer zra_...`), dibuat di tab **API & Endpoint**. Daftar endpoint lengkap ada di [SPEC.md](SPEC.md) dan di dashboard.
+- Upgrade dari v1 otomatis: data lama jadi pool `zro` (id 1), gateway key lama tetap khusus pool itu.
+
+```bash
+# buat pool OpenRouter lewat REST API
+curl http://localhost:3600/admin/api/pools -H "Authorization: Bearer zra_..." \
+  -H "Content-Type: application/json" \
+  -d '{"slug":"openrouter","name":"OpenRouter","base_url":"https://openrouter.ai/api/v1"}'
+
+# tambah key ke pool tsb (id dari response di atas)
+curl http://localhost:3600/admin/api/pools/2/keys -H "Authorization: Bearer zra_..." \
+  -H "Content-Type: application/json" -d '{"keys":"sk-or-1\nsk-or-2"}'
+
+# pakai: master key + prefix slug
+curl http://localhost:3600/v1/chat/completions -H "Authorization: Bearer zrp_MASTER" \
+  -H "Content-Type: application/json" \
+  -d '{"model":"openrouter/openai/gpt-4o-mini","messages":[{"role":"user","content":"halo"}]}'
+```
+
 ## ✨ Fitur
 
 - 🔄 **Rotasi & failover otomatis** — key kena 429/409/402/5xx langsung di-cooldown dan request dicoba ke key berikutnya; 401/403 menandai key `dead` (revive manual dari dashboard).
@@ -121,7 +152,7 @@ docker compose up -d --build
 | `PORT` | `3600` | Port HTTP |
 | `ADMIN_USER` | `admin` | Username dashboard |
 | `ADMIN_PASSWORD` | `admin` | Password awal (di-seed kalau settings kosong) |
-| `ZRO_BASE_URL` | `https://zro.moonmath.ai` | Origin upstream, TANPA `/v1` |
+| `ZRO_BASE_URL` | `https://zro.moonmath.ai` | Base URL pool pertama (`zro`) — **hanya dipakai saat seed awal**; setelah itu atur base URL tiap pool dari dashboard |
 | `DB_PATH` | `./data/zro-pool.db` | Lokasi file SQLite |
 | `TRUST_PROXY` | (kosong) | Set `1` kalau di belakang reverse proxy |
 | `LOG_LEVEL` | `info` | Log level pino |
@@ -130,7 +161,7 @@ Lihat [`.env.example`](.env.example) untuk contoh + komentar lengkap.
 
 ## 🧭 Mode Routing
 
-Diatur dari dashboard (**Settings**), berlaku global.
+Diatur **per pool** dari dashboard (tab **Pool → Pengaturan Pool**) atau `PATCH /admin/api/pools/:id`.
 
 | Mode | Cara kerja | Kapan dipakai |
 |---|---|---|
@@ -146,7 +177,7 @@ Definisi **eligible**: enabled, status tidak `dead`, tidak sedang cooldown, dan 
 npm test
 ```
 
-Suite e2e ini **spawn mock upstream sendiri** (`test/mock-upstream.js`, pure `node:http`) plus instance server sungguhan — **tanpa key asli, tanpa internet**. Skenario mencakup: login, bulk add, distribusi request, 429/401 handling (cooldown & dead), streaming SSE + pencatatan usage, antrean saat concurrency penuh, ganti mode routing, ganti password, dan `/healthz`. Exit code `0` = semua pass.
+Suite e2e ini **spawn mock upstream sendiri** (`test/mock-upstream.js`, pure `node:http`) plus instance server sungguhan — **tanpa key asli, tanpa internet**. Skenario mencakup: login, bulk add, distribusi request, 429/401 handling (cooldown & dead), streaming SSE + pencatatan usage, antrean saat concurrency penuh, ganti mode routing, ganti password, `/healthz`, plus multi-pool: pool kedua, key khusus pool (403 ke pool lain), auto-routing master key (prefix/pola/daftar model/default), `/v1/models` gabungan, token admin `zra_`, stats per pool, nonaktif & hapus pool. Exit code `0` = semua pass.
 
 ## 🔐 Keamanan & Catatan
 

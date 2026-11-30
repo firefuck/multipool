@@ -2,17 +2,20 @@ import { randomBytes } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { db, stmt, getSetting, setSetting, statsQuery, startOfDayUtc } from '../lib/db.js';
+import { db, stmt, getSetting, setSetting, statsQuery, startOfDayUtc, normalizeBaseUrl } from '../lib/db.js';
 import {
   hashPassword, verifyPassword, issueSession, sessionCookie, clearCookie,
-  readAdminUser, loginAllowed, recordLoginFailure, clearLoginFailures,
+  readAdminUser, loginAllowed, recordLoginFailure, clearLoginFailures, createAdminToken,
 } from '../lib/auth.js';
-import { pool } from '../lib/pool.js';
-import { upstreamBase, VERSION } from '../lib/proxy.js';
+import { pools } from '../lib/pool.js';
+import { VERSION, refreshModels, cachedModels } from '../lib/proxy.js';
 
 const publicDir = join(dirname(fileURLToPath(import.meta.url)), '..', 'public');
 
 const ROUTING_MODES = new Set(['affinity', 'no_rotate', 'round_robin']);
+const AUTH_STYLES = new Set(['bearer', 'x-api-key']);
+const SLUG_RE = /^[a-z0-9][a-z0-9_-]{0,39}$/;
+const RESERVED_SLUGS = new Set(['v1', 'admin', 'api', 'healthz']);
 const maskKey = (k) => (k.length <= 8 ? k : `${k.slice(0, 4)}...${k.slice(-4)}`);
 
 // Bodies arrive as raw Buffers (see server.js content parsers) — parse once.
@@ -23,42 +26,183 @@ function jsonBody(request) {
   else if (Buffer.isBuffer(b)) {
     try { b = JSON.parse(b.toString('utf8')); } catch { b = {}; }
   }
+  if (!b || typeof b !== 'object') b = {};
   request.parsedJsonBody = b;
   return b;
-}
-
-function requireAdmin(request, reply) {
-  const user = readAdminUser(request);
-  if (!user) {
-    reply.code(401).send({ error: 'belum login' });
-    return null;
-  }
-  return user;
 }
 
 function seedAdminCredentials() {
   if (!getSetting('admin_user')) setSetting('admin_user', process.env.ADMIN_USER || 'admin');
   if (!getSetting('admin_pass_hash')) setSetting('admin_pass_hash', hashPassword(process.env.ADMIN_PASSWORD || 'admin'));
-  if (!getSetting('routing_mode')) setSetting('routing_mode', 'affinity');
-  if (!getSetting('queue_timeout_ms')) setSetting('queue_timeout_ms', '30000');
-  if (!getSetting('failback')) setSetting('failback', '1');
 }
 seedAdminCredentials();
 
+// ---- presenters ---------------------------------------------------------------
+
+function keyView(row, mem, now = Date.now()) {
+  const status = !row.enabled ? 'paused'
+    : row.status === 'dead' ? 'dead'
+    : row.cooldown_until > now ? 'cooldown' : 'active';
+  return {
+    id: row.id,
+    pool_id: row.pool_id,
+    label: row.label,
+    key_masked: maskKey(row.key),
+    enabled: !!row.enabled,
+    status,
+    concurrency_limit: row.concurrency_limit,
+    inflight: mem ? mem.inflight : 0,
+    cooldown_remaining_ms: Math.max(0, row.cooldown_until - now),
+    last_error: row.last_error,
+    error_count: row.error_count,
+    total_requests: row.total_requests,
+    total_input_tokens: row.total_input_tokens,
+    total_output_tokens: row.total_output_tokens,
+    total_cached_tokens: row.total_cached_tokens,
+    cache_hit_rate: row.total_input_tokens > 0 ? row.total_cached_tokens / row.total_input_tokens : 0,
+    last_used_at: row.last_used_at,
+  };
+}
+
+const emptyAgg = { requests: 0, input_tokens: 0, output_tokens: 0, cached_tokens: 0, errors: 0 };
+
+function poolView(p, last24h) {
+  const c = p.cfg;
+  const l = last24h || emptyAgg;
+  return {
+    id: c.id,
+    slug: c.slug,
+    name: c.name,
+    base_url: c.base_url,
+    auth_style: c.auth_style,
+    enabled: c.enabled,
+    routing_mode: c.routing_mode,
+    queue_timeout_ms: c.queue_timeout_ms,
+    failback: c.failback,
+    model_patterns: c.model_patterns,
+    models: cachedModels(p),
+    models_cached_at: c.models_cached_at,
+    is_default: Number(getSetting('default_pool_id', '0')) === c.id,
+    created_at: c.created_at,
+    live: p.liveSnapshot(),
+    last24h: { ...emptyAgg, ...l },
+    cache_hit_rate_24h: l.input_tokens > 0 ? l.cached_tokens / l.input_tokens : 0,
+  };
+}
+
+function per24hByPool() {
+  const map = new Map();
+  for (const r of statsQuery.perPool.all({ since: Date.now() - 24 * 60 * 60 * 1000 })) map.set(r.pool_id, r);
+  return map;
+}
+
+/** Validate + normalize pool fields. `base` = existing row for PATCH. Returns {data} | {error}. */
+function poolInput(b, base = null) {
+  const out = base
+    ? { slug: base.slug, name: base.name, base_url: base.base_url, auth_style: base.auth_style, enabled: base.enabled ? 1 : 0,
+        routing_mode: base.routing_mode, queue_timeout_ms: base.queue_timeout_ms, failback: base.failback ? 1 : 0,
+        model_patterns: base.model_patterns }
+    : { slug: '', name: '', base_url: '', auth_style: 'bearer', enabled: 1, routing_mode: 'affinity', queue_timeout_ms: 30000,
+        failback: 1, model_patterns: '' };
+
+  if (b.slug != null) out.slug = String(b.slug).trim().toLowerCase();
+  if (!SLUG_RE.test(out.slug)) return { error: 'slug wajib: huruf kecil/angka/-/_ (maks 40), mis. "openrouter"' };
+  if (RESERVED_SLUGS.has(out.slug)) return { error: `slug "${out.slug}" tidak boleh dipakai` };
+  const clash = stmt.getPoolBySlug.get(out.slug);
+  if (clash && (!base || clash.id !== base.id)) return { error: `slug "${out.slug}" sudah dipakai pool lain` };
+
+  if (b.name != null) out.name = String(b.name).trim().slice(0, 100);
+  if (!out.name) out.name = out.slug;
+
+  if (b.base_url != null) {
+    try { out.base_url = normalizeBaseUrl(b.base_url); } catch (e) { return { error: `base_url tidak valid: ${e.message}` }; }
+  }
+  if (!out.base_url) return { error: 'base_url wajib, mis. https://openrouter.ai/api/v1' };
+
+  if (b.auth_style != null) {
+    if (!AUTH_STYLES.has(b.auth_style)) return { error: 'auth_style: bearer | x-api-key' };
+    out.auth_style = b.auth_style;
+  }
+  if (b.routing_mode != null) {
+    if (!ROUTING_MODES.has(b.routing_mode)) return { error: 'routing_mode tidak valid' };
+    out.routing_mode = b.routing_mode;
+  }
+  if (b.queue_timeout_ms != null) {
+    const t = Number(b.queue_timeout_ms);
+    if (!Number.isFinite(t) || t < 1000 || t > 300000) return { error: 'queue_timeout_ms 1000–300000' };
+    out.queue_timeout_ms = Math.round(t);
+  }
+  if (b.failback != null) out.failback = b.failback ? 1 : 0;
+  if (b.enabled != null) out.enabled = b.enabled ? 1 : 0;
+  if (b.model_patterns != null) {
+    const src = Array.isArray(b.model_patterns) ? b.model_patterns.join('\n') : String(b.model_patterns);
+    out.model_patterns = src.split(/[\n,]+/).map((s) => s.trim()).filter(Boolean).slice(0, 100).join('\n');
+  }
+  return { data: out };
+}
+
+function statsFor(poolId) {
+  const now = Date.now();
+  const dayAgo = now - 24 * 60 * 60 * 1000;
+  const pool = poolId ?? null;
+  const today = statsQuery.range.get({ since: startOfDayUtc(), pool });
+  const last24h = statsQuery.range.get({ since: dayAgo, pool });
+  const totals = statsQuery.totals.get({ pool });
+  const byBucket = new Map(statsQuery.hourly.all({ since: dayAgo, pool }).map((r) => [Number(r.bucket), r]));
+
+  const hourly = [];
+  const firstBucket = Math.floor(dayAgo / 3600000) * 3600000;
+  for (let b = firstBucket; b <= now; b += 3600000) {
+    const row = byBucket.get(b);
+    hourly.push({ hour: new Date(b).toISOString(), requests: row ? row.requests : 0, tokens: row ? row.tokens : 0 });
+  }
+
+  const live = { inflight: 0, queued: 0, total_keys: 0, active_keys: 0, cooldown_keys: 0, dead_keys: 0, paused_keys: 0 };
+  for (const p of pool == null ? pools.all() : [pools.get(pool)].filter(Boolean)) {
+    const s = p.liveSnapshot();
+    for (const k of Object.keys(live)) live[k] += s[k];
+  }
+
+  return {
+    pool_id: pool,
+    today,
+    last24h,
+    totals,
+    cache_hit_rate_24h: last24h.input_tokens > 0 ? last24h.cached_tokens / last24h.input_tokens : 0,
+    hourly,
+    live,
+    top_models: statsQuery.topModels.all({ since: dayAgo, pool }),
+  };
+}
+
+// ---- routes -------------------------------------------------------------------
+
 export function registerAdminRoutes(app) {
   // ---- static dashboard ---------------------------------------------------
+  const assets = { 'app.js': 'text/javascript', 'style.css': 'text/css' };
   app.get('/admin', async (_req, reply) => {
     reply.type('text/html; charset=utf-8').header('cache-control', 'no-store');
     return readFile(join(publicDir, 'index.html'));
   });
-  app.get('/admin/app.js', async (_req, reply) => {
-    reply.type('text/javascript; charset=utf-8').header('cache-control', 'no-store');
-    return readFile(join(publicDir, 'app.js'));
+  for (const [file, type] of Object.entries(assets)) {
+    app.get(`/admin/${file}`, async (_req, reply) => {
+      reply.type(`${type}; charset=utf-8`).header('cache-control', 'no-store');
+      return readFile(join(publicDir, file));
+    });
+  }
+
+  // every /admin/api/* route except login/logout requires an admin (cookie or zra_ token)
+  const OPEN = new Set(['/admin/api/login', '/admin/api/logout']);
+  app.addHook('preHandler', async (request, reply) => {
+    const path = request.url.split('?')[0];
+    if (!path.startsWith('/admin/api/') || OPEN.has(path)) return;
+    const user = readAdminUser(request);
+    if (!user) return reply.code(401).send({ error: 'belum login' });
+    request.adminUser = user;
   });
-  app.get('/admin/style.css', async (_req, reply) => {
-    reply.type('text/css; charset=utf-8').header('cache-control', 'no-store');
-    return readFile(join(publicDir, 'style.css'));
-  });
+
+  const notFound = (reply, what = 'data') => reply.code(404).send({ error: `${what} tidak ditemukan` });
+  const bad = (reply, error) => reply.code(400).send({ error });
 
   // ---- auth ---------------------------------------------------------------
   app.post('/admin/api/login', async (request, reply) => {
@@ -81,87 +225,142 @@ export function registerAdminRoutes(app) {
     return { ok: true };
   });
 
-  app.get('/admin/api/session', async (request, reply) => {
-    const user = readAdminUser(request);
-    if (!user) return reply.code(401).send({ error: 'belum login' });
-    return { user };
-  });
+  app.get('/admin/api/session', async (request) => ({ user: request.adminUser }));
 
   app.post('/admin/api/password', async (request, reply) => {
-    if (!requireAdmin(request, reply)) return reply;
     const { old_password, new_password } = jsonBody(request);
-    if (!verifyPassword(String(old_password || ''), getSetting('admin_pass_hash'))) {
-      return reply.code(400).send({ error: 'password lama salah' });
-    }
-    if (String(new_password || '').length < 4) {
-      return reply.code(400).send({ error: 'password baru minimal 4 karakter' });
-    }
+    if (!verifyPassword(String(old_password || ''), getSetting('admin_pass_hash'))) return bad(reply, 'password lama salah');
+    if (String(new_password || '').length < 4) return bad(reply, 'password baru minimal 4 karakter');
     setSetting('admin_pass_hash', hashPassword(new_password));
     return { ok: true };
   });
 
-  // ---- upstream keys --------------------------------------------------------
-  app.get('/admin/api/keys', async (request, reply) => {
-    if (!requireAdmin(request, reply)) return reply;
-    const now = Date.now();
-    const live = new Map();
-    for (const k of pool.keys.values()) live.set(k.id, k);
-    const keys = stmt.listUpstream.all().map((row) => {
-      const mem = live.get(row.id);
-      const status = !row.enabled ? 'paused'
-        : row.status === 'dead' ? 'dead'
-        : row.cooldown_until > now ? 'cooldown' : 'active';
-      return {
-        id: row.id,
-        label: row.label,
-        key_masked: maskKey(row.key),
-        enabled: !!row.enabled,
-        status,
-        concurrency_limit: row.concurrency_limit,
-        inflight: mem ? mem.inflight : 0,
-        cooldown_remaining_ms: Math.max(0, row.cooldown_until - now),
-        last_error: row.last_error,
-        error_count: row.error_count,
-        total_requests: row.total_requests,
-        total_input_tokens: row.total_input_tokens,
-        total_output_tokens: row.total_output_tokens,
-        total_cached_tokens: row.total_cached_tokens,
-        cache_hit_rate: row.total_input_tokens > 0 ? row.total_cached_tokens / row.total_input_tokens : 0,
-        last_used_at: row.last_used_at,
-      };
-    });
-    return { keys };
+  // ---- admin API tokens -----------------------------------------------------
+  app.get('/admin/api/tokens', async () => ({ tokens: stmt.listAdminTokens.all() }));
+
+  app.post('/admin/api/tokens', async (request) => createAdminToken(jsonBody(request).name));
+
+  app.delete('/admin/api/tokens/:id', async (request, reply) => {
+    const r = stmt.deleteAdminToken.run(Number(request.params.id));
+    if (!r.changes) return notFound(reply, 'token');
+    return { ok: true };
   });
 
-  app.post('/admin/api/keys', async (request, reply) => {
-    if (!requireAdmin(request, reply)) return reply;
-    const { keys, label } = jsonBody(request);
-    const lines = String(keys || '')
+  // ---- pools ------------------------------------------------------------------
+  app.get('/admin/api/pools', async () => {
+    const agg = per24hByPool();
+    return { pools: pools.all().map((p) => poolView(p, agg.get(p.id))) };
+  });
+
+  app.post('/admin/api/pools', async (request, reply) => {
+    const { data, error } = poolInput(jsonBody(request));
+    if (error) return bad(reply, error);
+    const r = stmt.insertPool.run({ ...data, created_at: Date.now() });
+    const id = Number(r.lastInsertRowid);
+    if (!pools.get(Number(getSetting('default_pool_id', '0')))) setSetting('default_pool_id', String(id));
+    pools.reload();
+    return { id, slug: data.slug };
+  });
+
+  app.get('/admin/api/pools/:pid', async (request, reply) => {
+    const p = pools.get(request.params.pid);
+    if (!p) return notFound(reply, 'pool');
+    return poolView(p, per24hByPool().get(p.id));
+  });
+
+  app.patch('/admin/api/pools/:pid', async (request, reply) => {
+    const row = stmt.getPool.get(Number(request.params.pid));
+    if (!row) return notFound(reply, 'pool');
+    const { data, error } = poolInput(jsonBody(request), row);
+    if (error) return bad(reply, error);
+    stmt.updatePool.run({ ...data, id: row.id });
+    if (data.base_url !== row.base_url || data.auth_style !== row.auth_style) stmt.setPoolModels.run('[]', 0, row.id);
+    pools.reload();
+    return { ok: true };
+  });
+
+  app.delete('/admin/api/pools/:pid', async (request, reply) => {
+    const id = Number(request.params.pid);
+    if (!stmt.getPool.get(id)) return notFound(reply, 'pool');
+    db.transaction(() => {
+      stmt.deletePoolKeys.run(id);
+      stmt.deletePoolGateway.run(id); // scoped keys would be useless; master keys untouched
+      stmt.deletePool.run(id);
+    })();
+    if (Number(getSetting('default_pool_id', '0')) === id) {
+      const next = stmt.listPools.all()[0];
+      setSetting('default_pool_id', next ? String(next.id) : '0');
+    }
+    pools.reload();
+    return { ok: true };
+  });
+
+  app.post('/admin/api/pools/:pid/models/refresh', async (request, reply) => {
+    const p = pools.get(request.params.pid);
+    if (!p) return notFound(reply, 'pool');
+    try {
+      return { models: await refreshModels(p) };
+    } catch (e) {
+      return reply.code(502).send({ error: `gagal ambil daftar model: ${e.message}` });
+    }
+  });
+
+  app.get('/admin/api/pools/:pid/stats', async (request, reply) => {
+    const p = pools.get(request.params.pid);
+    if (!p) return notFound(reply, 'pool');
+    return statsFor(p.id);
+  });
+
+  // ---- upstream keys --------------------------------------------------------
+  function listKeys(poolId) {
+    const now = Date.now();
+    const rows = poolId == null ? stmt.listUpstream.all() : stmt.listUpstreamByPool.all(poolId);
+    return rows.map((row) => keyView(row, pools.get(row.pool_id)?.keys.get(row.id), now));
+  }
+
+  function addKeys(poolId, b, reply) {
+    const p = pools.get(poolId);
+    if (!p) return notFound(reply, 'pool');
+    const lines = String(Array.isArray(b.keys) ? b.keys.join('\n') : b.keys || '')
       .split(/\r?\n/)
       .map((s) => s.trim())
       .filter(Boolean);
-    if (!lines.length) return reply.code(400).send({ error: 'tidak ada key yang dikirim' });
-    if (lines.length > 500) return reply.code(400).send({ error: 'maksimal 500 key sekali tambah' });
+    if (!lines.length) return bad(reply, 'tidak ada key yang dikirim');
+    if (lines.length > 500) return bad(reply, 'maksimal 500 key sekali tambah');
     const now = Date.now();
     let added = 0;
-    for (const k of lines) {
-      const r = stmt.insertUpstream.run(k, String(label || '').slice(0, 100), now);
-      if (r.changes > 0) added++;
-    }
-    pool.reloadKeys();
+    db.transaction(() => {
+      for (const k of lines) if (stmt.insertUpstream.run(k, String(b.label || '').slice(0, 100), p.id, now).changes) added++;
+    })();
+    p.reloadKeys();
     return { added, duplicates: lines.length - added };
+  }
+
+  app.get('/admin/api/pools/:pid/keys', async (request, reply) => {
+    if (!pools.get(request.params.pid)) return notFound(reply, 'pool');
+    return { keys: listKeys(Number(request.params.pid)) };
+  });
+
+  app.post('/admin/api/pools/:pid/keys', async (request, reply) => addKeys(Number(request.params.pid), jsonBody(request), reply));
+
+  // all keys (optionally ?pool_id=) / bulk add with pool_id in body (default pool when omitted)
+  app.get('/admin/api/keys', async (request) => {
+    const q = request.query?.pool_id;
+    return { keys: listKeys(q != null && q !== '' ? Number(q) : null) };
+  });
+
+  app.post('/admin/api/keys', async (request, reply) => {
+    const b = jsonBody(request);
+    return addKeys(Number(b.pool_id ?? getSetting('default_pool_id', '0')), b, reply);
   });
 
   app.patch('/admin/api/keys/:id', async (request, reply) => {
-    if (!requireAdmin(request, reply)) return reply;
     const id = Number(request.params.id);
     const b = jsonBody(request);
     let limit;
     if (b.concurrency_limit != null) {
       limit = Number(b.concurrency_limit);
-      if (!Number.isInteger(limit) || limit < 1 || limit > 100) {
-        return reply.code(400).send({ error: 'concurrency_limit harus 1–100' });
-      }
+      if (!Number.isInteger(limit) || limit < 1 || limit > 100) return bad(reply, 'concurrency_limit harus 1–100');
     }
     const r = stmt.updateUpstreamPatch.run(
       b.label != null ? String(b.label).slice(0, 100) : null,
@@ -169,119 +368,103 @@ export function registerAdminRoutes(app) {
       limit ?? null,
       id,
     );
-    if (!r.changes) return reply.code(404).send({ error: 'key tidak ditemukan' });
-    pool.reloadKeys();
+    if (!r.changes) return notFound(reply, 'key');
+    pools.ownerOfKey(id)?.reloadKeys();
     return { ok: true };
   });
 
   app.post('/admin/api/keys/:id/reset', async (request, reply) => {
-    if (!requireAdmin(request, reply)) return reply;
-    const r = stmt.resetUpstream.run(Number(request.params.id));
-    if (!r.changes) return reply.code(404).send({ error: 'key tidak ditemukan' });
-    pool.reloadKeys();
+    const id = Number(request.params.id);
+    const r = stmt.resetUpstream.run(id);
+    if (!r.changes) return notFound(reply, 'key');
+    pools.ownerOfKey(id)?.reloadKeys();
     return { ok: true };
   });
 
   app.delete('/admin/api/keys/:id', async (request, reply) => {
-    if (!requireAdmin(request, reply)) return reply;
-    const r = stmt.deleteUpstream.run(Number(request.params.id));
-    if (!r.changes) return reply.code(404).send({ error: 'key tidak ditemukan' });
-    pool.reloadKeys();
+    const id = Number(request.params.id);
+    const owner = pools.ownerOfKey(id);
+    const r = stmt.deleteUpstream.run(id);
+    if (!r.changes) return notFound(reply, 'key');
+    owner?.reloadKeys();
     return { ok: true };
   });
 
   // ---- gateway keys ---------------------------------------------------------
-  app.get('/admin/api/gateway-keys', async (request, reply) => {
-    if (!requireAdmin(request, reply)) return reply;
-    return { keys: stmt.listGateway.all() };
-  });
+  // pool_id: null = master key (all pools, auto-routing), number = scoped to one pool
+  function parsePoolScope(v, reply) {
+    if (v === null || v === '' || v === 'all') return { scope: null };
+    const p = pools.get(Number(v));
+    if (!p) {
+      bad(reply, 'pool_id tidak ditemukan');
+      return null;
+    }
+    return { scope: p.id };
+  }
+
+  app.get('/admin/api/gateway-keys', async () => ({
+    keys: stmt.listGateway.all().map((k) => ({ ...k, enabled: !!k.enabled, scope: k.pool_id == null ? 'all' : 'pool' })),
+  }));
 
   app.post('/admin/api/gateway-keys', async (request, reply) => {
-    if (!requireAdmin(request, reply)) return reply;
-    const name = String(jsonBody(request).name || '').slice(0, 100);
+    const b = jsonBody(request);
+    const s = parsePoolScope(b.pool_id ?? null, reply);
+    if (!s) return reply;
+    const name = String(b.name || '').slice(0, 100);
     const key = `zrp_${randomBytes(24).toString('hex')}`;
-    const r = stmt.insertGateway.run(key, name, Date.now());
-    return { id: Number(r.lastInsertRowid), key };
+    const r = stmt.insertGateway.run(key, name, s.scope, Date.now());
+    return { id: Number(r.lastInsertRowid), key, pool_id: s.scope };
   });
 
   app.patch('/admin/api/gateway-keys/:id', async (request, reply) => {
-    if (!requireAdmin(request, reply)) return reply;
+    const id = Number(request.params.id);
     const b = jsonBody(request);
     const r = stmt.patchGateway.run(
       b.name != null ? String(b.name).slice(0, 100) : null,
       b.enabled != null ? (b.enabled ? 1 : 0) : null,
-      Number(request.params.id),
+      id,
     );
-    if (!r.changes) return reply.code(404).send({ error: 'key tidak ditemukan' });
+    if (!r.changes) return notFound(reply, 'key');
+    if (b.pool_id !== undefined) {
+      const s = parsePoolScope(b.pool_id, reply);
+      if (!s) return reply;
+      stmt.setGatewayPool.run(s.scope, id);
+    }
     return { ok: true };
   });
 
   app.delete('/admin/api/gateway-keys/:id', async (request, reply) => {
-    if (!requireAdmin(request, reply)) return reply;
     const r = stmt.deleteGateway.run(Number(request.params.id));
-    if (!r.changes) return reply.code(404).send({ error: 'key tidak ditemukan' });
+    if (!r.changes) return notFound(reply, 'key');
     return { ok: true };
   });
 
-  // ---- settings ---------------------------------------------------------------
-  app.get('/admin/api/settings', async (request, reply) => {
-    if (!requireAdmin(request, reply)) return reply;
-    return {
-      routing_mode: getSetting('routing_mode', 'affinity'),
-      queue_timeout_ms: Number(getSetting('queue_timeout_ms', '30000')),
-      failback: getSetting('failback', '1') === '1',
-      upstream_base_url: upstreamBase,
-      version: VERSION,
-    };
-  });
+  // ---- global settings -------------------------------------------------------
+  app.get('/admin/api/settings', async () => ({
+    default_pool_id: Number(getSetting('default_pool_id', '0')) || null,
+    version: VERSION,
+  }));
 
   app.patch('/admin/api/settings', async (request, reply) => {
-    if (!requireAdmin(request, reply)) return reply;
     const b = jsonBody(request);
-    if (b.routing_mode != null) {
-      if (!ROUTING_MODES.has(b.routing_mode)) return reply.code(400).send({ error: 'routing_mode tidak valid' });
-      setSetting('routing_mode', b.routing_mode);
+    if (b.default_pool_id !== undefined) {
+      if (b.default_pool_id === null) setSetting('default_pool_id', '0');
+      else if (!pools.get(b.default_pool_id)) return bad(reply, 'default_pool_id tidak ditemukan');
+      else setSetting('default_pool_id', String(Number(b.default_pool_id)));
     }
-    if (b.queue_timeout_ms != null) {
-      const t = Number(b.queue_timeout_ms);
-      if (!Number.isFinite(t) || t < 1000 || t > 300000) return reply.code(400).send({ error: 'queue_timeout_ms 1000–300000' });
-      setSetting('queue_timeout_ms', String(Math.round(t)));
-    }
-    if (b.failback != null) setSetting('failback', b.failback ? '1' : '0');
     return { ok: true };
   });
 
   // ---- stats -------------------------------------------------------------------
+  // GET /admin/api/stats            → all pools combined (+ per-pool summary)
+  // GET /admin/api/stats?pool_id=N  → one pool
   app.get('/admin/api/stats', async (request, reply) => {
-    if (!requireAdmin(request, reply)) return reply;
-    const now = Date.now();
-    const dayAgo = now - 24 * 60 * 60 * 1000;
-    const today = statsQuery.range.get(startOfDayUtc());
-    const last24h = statsQuery.range.get(dayAgo);
-    const totals = statsQuery.totals.get();
-    const hourlyRows = statsQuery.hourly.all(dayAgo);
-    const byBucket = new Map(hourlyRows.map((r) => [Number(r.bucket), r]));
-
-    const hourly = [];
-    const firstBucket = Math.floor(dayAgo / 3600000) * 3600000;
-    for (let b = firstBucket; b <= now; b += 3600000) {
-      const row = byBucket.get(b);
-      hourly.push({
-        hour: new Date(b).toISOString(),
-        requests: row ? row.requests : 0,
-        tokens: row ? row.tokens : 0,
-      });
+    const q = request.query?.pool_id;
+    if (q != null && q !== '') {
+      if (!pools.get(q)) return notFound(reply, 'pool');
+      return statsFor(Number(q));
     }
-
-    const cacheHit = last24h.input_tokens > 0 ? last24h.cached_tokens / last24h.input_tokens : 0;
-    return {
-      today,
-      last24h,
-      totals,
-      cache_hit_rate_24h: cacheHit,
-      hourly,
-      live: pool.liveSnapshot(),
-      top_models: statsQuery.topModels.all(dayAgo),
-    };
+    const agg = per24hByPool();
+    return { ...statsFor(null), pools: pools.all().map((p) => poolView(p, agg.get(p.id))) };
   });
 }

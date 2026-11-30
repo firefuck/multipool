@@ -32,7 +32,10 @@ function sendJson(res, status, payload, extraHeaders = {}) {
   res.end(body);
 }
 
-async function handleChat(req, res, raw) {
+// Optional path prefix simulates a second provider: /b/v1/... → provider "b".
+const MODELS = { root: ['glm-5.3', 'glm-5.3-air'], b: ['llama-4', 'qwen-3'] };
+
+async function handleChat(req, res, raw, provider = 'root') {
   const text = raw.toString('utf8').trim();
   if (!text) {
     return sendJson(res, 400, { error: { message: 'empty body' } });
@@ -88,6 +91,8 @@ async function handleChat(req, res, raw) {
 
   return sendJson(res, 200, {
     id: 'chatcmpl-mock',
+    model: body.model ?? null, // echo so tests can check "slug/model" stripping
+    provider,
     choices: [{ message: { role: 'assistant', content } }],
     usage,
   });
@@ -100,15 +105,20 @@ const server = http.createServer((req, res) => {
   req.on('end', async () => {
     const raw = Buffer.concat(chunks);
     try {
-      const { pathname } = new URL(req.url, `http://127.0.0.1:${PORT}`);
+      let { pathname } = new URL(req.url, `http://127.0.0.1:${PORT}`);
+      let provider = 'root';
+      if (pathname.startsWith('/b/')) {
+        provider = 'b';
+        pathname = pathname.slice(2);
+      }
       if (req.method === 'GET' && pathname === '/v1/models') {
         return sendJson(res, 200, {
           object: 'list',
-          data: [{ id: 'glm-5.3' }, { id: 'glm-5.3-air' }],
+          data: MODELS[provider].map((id) => ({ id })),
         });
       }
       if (req.method === 'POST' && pathname === '/v1/chat/completions') {
-        return await handleChat(req, res, raw);
+        return await handleChat(req, res, raw, provider);
       }
       return sendJson(res, 404, { error: 'not found' });
     } catch (err) {

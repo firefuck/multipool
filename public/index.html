@@ -36,10 +36,10 @@
       <div class="brand small">ZRO&nbsp;POOL</div>
       <nav id="nav" class="nav" aria-label="Navigasi dashboard">
         <button class="nav-btn" type="button" data-action="nav" data-section="ringkasan">Ringkasan</button>
-        <button class="nav-btn" type="button" data-action="nav" data-section="keys">Key Upstream</button>
+        <button class="nav-btn" type="button" data-action="nav" data-section="pools">Pool</button>
         <button class="nav-btn" type="button" data-action="nav" data-section="gateway">Key Gateway</button>
+        <button class="nav-btn" type="button" data-action="nav" data-section="api">API &amp; Endpoint</button>
         <button class="nav-btn" type="button" data-action="nav" data-section="settings">Pengaturan</button>
-        <button class="nav-btn" type="button" data-action="nav" data-section="endpoint">Endpoint</button>
       </nav>
       <div id="user-chip" class="user-chip" title="User login"></div>
     </div>
@@ -47,11 +47,11 @@
 
   <main class="main">
 
-    <!-- ===== Ringkasan ===== -->
+    <!-- ===== Ringkasan (semua pool) ===== -->
     <section class="section" data-name="ringkasan">
       <div class="stat-grid">
         <div class="card stat">
-          <div class="stat-label">Requests 24 jam</div>
+          <div class="stat-label">Requests 24 jam · semua pool</div>
           <div class="stat-value" id="stat-req">–</div>
           <div class="stat-sub" id="stat-req-sub"></div>
         </div>
@@ -78,12 +78,21 @@
         <div class="card stat">
           <div class="stat-label">Inflight &amp; Antrean</div>
           <div class="stat-value" id="stat-live">–</div>
-          <div class="stat-sub" id="stat-live-sub">inflight / antre (realtime)</div>
+          <div class="stat-sub">inflight / antre (realtime)</div>
         </div>
       </div>
+
+      <div class="card">
+        <div class="card-head">
+          <div class="card-title">Pool <span id="pool-count" class="count-chip"></span></div>
+          <button class="btn small primary" type="button" data-action="pool-new">+ Pool Baru</button>
+        </div>
+        <div id="pool-grid" class="pool-grid"><div class="empty">Memuat…</div></div>
+      </div>
+
       <div class="grid-2">
         <div class="card">
-          <div class="card-title">Requests per Jam (24 jam terakhir)</div>
+          <div class="card-title">Requests per Jam (24 jam, semua pool)</div>
           <canvas id="chart" class="chart" height="240" role="img" aria-label="Grafik batang requests per jam"></canvas>
         </div>
         <div class="card">
@@ -93,44 +102,203 @@
       </div>
     </section>
 
-    <!-- ===== Key Upstream ===== -->
-    <section class="section" data-name="keys" hidden>
-      <div class="card">
-        <div class="card-title">Key Upstream <span id="keys-count" class="count-chip"></span></div>
-        <div class="table-scroll">
-          <table class="tbl">
-            <thead>
-              <tr>
-                <th>Key</th>
-                <th>Status</th>
-                <th>Inflight / Limit</th>
-                <th>Cache Hit</th>
-                <th>Requests</th>
-                <th>Token (in/out/cache)</th>
-                <th>Error Terakhir</th>
-                <th>Aksi</th>
-              </tr>
-            </thead>
-            <tbody id="keys-tbody">
-              <tr><td colspan="8" class="empty">Memuat…</td></tr>
-            </tbody>
-          </table>
-        </div>
-      </div>
-      <div class="card">
-        <div class="card-title">Tambah Key</div>
-        <form id="add-key-form" class="add-key-grid">
-          <textarea id="add-keys-text" rows="5" class="mono"
-            placeholder="Tempel key di sini, satu key per baris&#10;sk-aaaa...&#10;sk-bbbb..." required></textarea>
-          <div class="add-key-side">
-            <label class="field">
-              <span>Label (opsional)</span>
-              <input id="add-key-label" placeholder="mis. akun utama" maxlength="100">
-            </label>
-            <button class="btn primary" type="submit">Tambah</button>
-            <div class="hint">Duplikat otomatis dilewati. Maks 500 key sekali tambah.</div>
+    <!-- ===== Pool ===== -->
+    <section class="section" data-name="pools" hidden>
+      <div id="pool-tabs" class="pool-tabs" role="tablist" aria-label="Pilih pool"></div>
+
+      <!-- form pool baru -->
+      <div id="pool-new" class="card" hidden>
+        <div class="card-title">Pool Baru</div>
+        <form id="pool-new-form" class="pool-form">
+          <label class="field">
+            <span>Preset Provider</span>
+            <select id="pn-preset"></select>
+            <div class="hint">Mengisi Base URL otomatis. Semua provider harus OpenAI-compatible.</div>
+          </label>
+          <label class="field">
+            <span>Slug (dipakai di URL &amp; prefix model)</span>
+            <input id="pn-slug" placeholder="mis. openrouter" maxlength="40" spellcheck="false" required>
+          </label>
+          <label class="field">
+            <span>Nama</span>
+            <input id="pn-name" placeholder="mis. OpenRouter" maxlength="100">
+          </label>
+          <label class="field span-2">
+            <span>Base URL (termasuk /v1 atau path versi provider)</span>
+            <input id="pn-base" class="mono" placeholder="https://openrouter.ai/api/v1" spellcheck="false" required>
+          </label>
+          <label class="field">
+            <span>Header Auth Upstream</span>
+            <select id="pn-auth">
+              <option value="bearer">Authorization: Bearer (standar)</option>
+              <option value="x-api-key">x-api-key</option>
+            </select>
+          </label>
+          <label class="field">
+            <span>Routing Mode</span>
+            <select id="pn-routing">
+              <option value="affinity">Cache-Affinity (rekomendasi)</option>
+              <option value="no_rotate">No-Rotate</option>
+              <option value="round_robin">Round-Robin</option>
+            </select>
+          </label>
+          <label class="field span-2">
+            <span>Pola Model untuk Auto-Routing (opsional)</span>
+            <input id="pn-patterns" class="mono" placeholder="mis. glm-*, llama-*" spellcheck="false">
+            <div class="hint">Master key di <span class="mono">/v1</span> akan mengarahkan model yang cocok ke pool ini.</div>
+          </label>
+          <div id="pn-err" class="form-error hidden span-2"></div>
+          <div class="span-2 row-gap">
+            <button class="btn primary" type="submit">Buat Pool</button>
+            <button class="btn" type="button" data-action="pool-new-cancel">Batal</button>
           </div>
         </form>
+      </div>
+
+      <!-- detail pool terpilih -->
+      <div id="pool-detail" hidden>
+        <div class="card pool-head">
+          <div>
+            <div class="pool-title"><span id="pd-name"></span> <span id="pd-badges"></span></div>
+            <div class="muted small mono" id="pd-sub"></div>
+          </div>
+          <div class="row-gap">
+            <button class="btn small" type="button" data-action="pool-default" id="pd-default-btn">Jadikan Default</button>
+            <button class="btn small" type="button" data-action="pool-toggle" id="pd-toggle-btn">Nonaktifkan</button>
+          </div>
+        </div>
+
+        <div class="stat-grid">
+          <div class="card stat">
+            <div class="stat-label">Requests 24 jam</div>
+            <div class="stat-value" id="pd-req">–</div>
+            <div class="stat-sub" id="pd-req-sub"></div>
+          </div>
+          <div class="card stat">
+            <div class="stat-label">Token In / Out 24 jam</div>
+            <div class="stat-value" id="pd-tok">–</div>
+            <div class="stat-sub" id="pd-tok-sub"></div>
+          </div>
+          <div class="card stat">
+            <div class="stat-label">Cache Hit Rate 24 jam</div>
+            <div class="stat-value" id="pd-cache">–</div>
+            <div class="stat-sub" id="pd-cache-sub"></div>
+          </div>
+          <div class="card stat">
+            <div class="stat-label">Key Upstream</div>
+            <div class="stat-pills" id="pd-keys">–</div>
+            <div class="stat-sub" id="pd-live"></div>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-title">Key Upstream <span id="keys-count" class="count-chip"></span></div>
+          <div class="table-scroll">
+            <table class="tbl">
+              <thead>
+                <tr>
+                  <th>Key</th>
+                  <th>Status</th>
+                  <th>Inflight / Limit</th>
+                  <th>Cache Hit</th>
+                  <th>Requests</th>
+                  <th>Token (in/out/cache)</th>
+                  <th>Error Terakhir</th>
+                  <th>Aksi</th>
+                </tr>
+              </thead>
+              <tbody id="keys-tbody">
+                <tr><td colspan="8" class="empty">Memuat…</td></tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-title">Tambah Key ke Pool Ini</div>
+          <form id="add-key-form" class="add-key-grid">
+            <textarea id="add-keys-text" rows="5" class="mono"
+              placeholder="Tempel key di sini, satu key per baris&#10;sk-aaaa...&#10;sk-bbbb..." required></textarea>
+            <div class="add-key-side">
+              <label class="field">
+                <span>Label (opsional)</span>
+                <input id="add-key-label" placeholder="mis. akun utama" maxlength="100">
+              </label>
+              <button class="btn primary" type="submit">Tambah</button>
+              <div class="hint">Duplikat otomatis dilewati. Maks 500 key sekali tambah.</div>
+            </div>
+          </form>
+        </div>
+
+        <div class="grid-2">
+          <div class="card">
+            <div class="card-title">Pengaturan Pool</div>
+            <form id="pool-form" class="form-col">
+              <div class="pool-form">
+                <label class="field">
+                  <span>Slug</span>
+                  <input id="pf-slug" maxlength="40" spellcheck="false" required>
+                </label>
+                <label class="field">
+                  <span>Nama</span>
+                  <input id="pf-name" maxlength="100">
+                </label>
+              </div>
+              <label class="field">
+                <span>Base URL</span>
+                <input id="pf-base" class="mono" spellcheck="false" required>
+              </label>
+              <div class="pool-form">
+                <label class="field">
+                  <span>Header Auth Upstream</span>
+                  <select id="pf-auth">
+                    <option value="bearer">Authorization: Bearer</option>
+                    <option value="x-api-key">x-api-key</option>
+                  </select>
+                </label>
+                <label class="field">
+                  <span>Queue Timeout (detik)</span>
+                  <input id="pf-timeout" type="number" min="1" max="300" step="0.5">
+                </label>
+              </div>
+              <label class="field">
+                <span>Routing Mode</span>
+                <select id="pf-routing">
+                  <option value="affinity">Cache-Affinity (rekomendasi)</option>
+                  <option value="no_rotate">No-Rotate</option>
+                  <option value="round_robin">Round-Robin</option>
+                </select>
+                <div id="routing-desc" class="hint"></div>
+              </label>
+              <label class="check">
+                <input id="pf-failback" type="checkbox">
+                <span>Failback otomatis ke key utama (mode No-Rotate)</span>
+              </label>
+              <label class="field">
+                <span>Pola Model (auto-routing master key)</span>
+                <textarea id="pf-patterns" rows="3" class="mono" placeholder="satu pola per baris, mis.&#10;glm-*&#10;llama-*"></textarea>
+                <div class="hint"><span class="mono">*</span> = apa saja, <span class="mono">?</span> = satu karakter. Tidak peka huruf besar/kecil.</div>
+              </label>
+              <button class="btn primary self-start" type="submit">Simpan Pengaturan Pool</button>
+            </form>
+          </div>
+          <div class="card">
+            <div class="card-head">
+              <div class="card-title">Model Tersedia <span id="pd-models-count" class="count-chip"></span></div>
+              <button class="btn small" type="button" data-action="pool-models-refresh">Ambil dari Upstream</button>
+            </div>
+            <div id="pd-models" class="model-list"></div>
+            <div id="pd-models-at" class="hint"></div>
+            <div class="card-title danger-title">Zona Bahaya</div>
+            <p class="hint">Menghapus pool juga menghapus semua key upstream dan gateway key khusus pool ini. Master key tidak terpengaruh.</p>
+            <button class="btn danger" type="button" data-action="pool-delete">Hapus Pool</button>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-title">Requests per Jam (24 jam, pool ini)</div>
+          <canvas id="pd-chart" class="chart" height="200" role="img" aria-label="Grafik requests per jam pool ini"></canvas>
+        </div>
       </div>
     </section>
 
@@ -140,9 +308,13 @@
         <div class="card-title">Buat Gateway Key Baru</div>
         <form id="gw-create-form" class="inline-form">
           <input id="gw-name" placeholder="Nama (mis. laptop, produksi)" maxlength="100">
+          <select id="gw-scope" class="scope-select" aria-label="Akses pool"></select>
           <button class="btn primary" type="submit">Buat Key</button>
         </form>
-        <div class="hint">Key dipakai klien sebagai Bearer token ke <span class="mono">/v1/*</span>.</div>
+        <div class="hint">
+          <b>Semua pool (master)</b>: bisa akses semua pool lewat <span class="mono">/v1</span> (auto-routing by model) atau <span class="mono">/p/{slug}/v1</span>.
+          <b>Satu pool</b>: hanya bisa akses pool itu.
+        </div>
       </div>
       <div class="card">
         <div class="card-title">Daftar Gateway Key <span id="gw-count" class="count-chip"></span></div>
@@ -150,30 +322,73 @@
       </div>
     </section>
 
+    <!-- ===== API & Endpoint ===== -->
+    <section class="section" data-name="api" hidden>
+      <div class="card">
+        <div class="card-title">Konfigurasi Klien</div>
+        <div class="ep-row">
+          <span class="ep-label">Gateway Key</span>
+          <select id="ep-key-select"></select>
+          <code id="ep-key-code" class="ep-code mono"></code>
+          <button class="btn small" type="button" data-action="copy" data-target="ep-key-code">Salin</button>
+        </div>
+        <div class="ep-row">
+          <span class="ep-label">Base URL</span>
+          <select id="ep-pool-select"></select>
+          <code id="ep-base" class="ep-code mono"></code>
+          <button class="btn small" type="button" data-action="copy" data-target="ep-base">Salin</button>
+        </div>
+        <div id="ep-hint" class="hint"></div>
+      </div>
+      <div class="card">
+        <div class="card-head">
+          <div class="card-title">Contoh cURL</div>
+          <button class="btn small" type="button" data-action="copy" data-target="ep-curl">Salin</button>
+        </div>
+        <pre id="ep-curl" class="curl mono"></pre>
+      </div>
+
+      <div class="card">
+        <div class="card-title">Token REST API Admin <span id="tok-count" class="count-chip"></span></div>
+        <form id="tok-create-form" class="inline-form">
+          <input id="tok-name" placeholder="Nama token (mis. bot-deploy)" maxlength="100">
+          <button class="btn primary" type="submit">Buat Token</button>
+        </form>
+        <div id="tok-new" class="tok-new" hidden>
+          <div class="hint">Token baru — <b>salin sekarang</b>, tidak akan ditampilkan lagi:</div>
+          <div class="gw-key-row"><code id="tok-new-code" class="mono small"></code>
+            <button class="btn tiny" type="button" data-action="copy" data-target="tok-new-code">Salin</button></div>
+        </div>
+        <div id="tok-list" class="gw-list"></div>
+        <div class="hint">Pakai sebagai <span class="mono">Authorization: Bearer zra_...</span> ke semua endpoint <span class="mono">/admin/api/*</span>.</div>
+      </div>
+
+      <div class="card">
+        <div class="card-head">
+          <div class="card-title">Referensi REST API Admin</div>
+          <button class="btn small" type="button" data-action="copy" data-target="api-ref-curl">Salin contoh</button>
+        </div>
+        <div class="table-scroll">
+          <table class="tbl api-ref">
+            <thead><tr><th>Method</th><th>Path</th><th>Keterangan</th></tr></thead>
+            <tbody id="api-ref"></tbody>
+          </table>
+        </div>
+        <pre id="api-ref-curl" class="curl mono"></pre>
+      </div>
+    </section>
+
     <!-- ===== Pengaturan ===== -->
     <section class="section" data-name="settings" hidden>
       <div class="card">
-        <div class="card-title">Pengaturan Routing</div>
+        <div class="card-title">Pool Default</div>
         <form id="settings-form" class="form-col">
           <label class="field">
-            <span>Routing Mode</span>
-            <select id="set-routing">
-              <option value="affinity">Cache-Affinity (rekomendasi)</option>
-              <option value="no_rotate">No-Rotate</option>
-              <option value="round_robin">Round-Robin</option>
-            </select>
-            <div id="routing-desc" class="hint"></div>
+            <span>Pool default untuk master key</span>
+            <select id="set-default-pool"></select>
+            <div class="hint">Dipakai master key di <span class="mono">/v1</span> kalau model tidak cocok dengan prefix, pola, atau daftar model pool manapun.</div>
           </label>
-          <label class="field">
-            <span>Queue Timeout (detik)</span>
-            <input id="set-timeout" type="number" min="1" max="300" step="0.5">
-            <div class="hint">1–300 detik. Lama request mengantre saat semua key penuh sebelum ditolak 429.</div>
-          </label>
-          <label class="check">
-            <input id="set-failback" type="checkbox">
-            <span>Failback otomatis ke key utama (mode No-Rotate)</span>
-          </label>
-          <button class="btn primary self-start" type="submit">Simpan Pengaturan</button>
+          <button class="btn primary self-start" type="submit">Simpan</button>
         </form>
         <div id="settings-info" class="hint"></div>
       </div>
@@ -200,32 +415,6 @@
         <div class="card-title">Sesi</div>
         <p class="hint">Keluar dari dashboard di browser ini.</p>
         <button id="logout-btn" class="btn danger" type="button">Keluar (Logout)</button>
-      </div>
-    </section>
-
-    <!-- ===== Endpoint ===== -->
-    <section class="section" data-name="endpoint" hidden>
-      <div class="card">
-        <div class="card-title">Konfigurasi Klien</div>
-        <div class="ep-row">
-          <span class="ep-label">Base URL</span>
-          <code id="ep-base" class="ep-code mono"></code>
-          <button class="btn small" type="button" data-action="copy" data-target="ep-base">Salin</button>
-        </div>
-        <div class="ep-row">
-          <span class="ep-label">Gateway Key</span>
-          <select id="ep-key-select"></select>
-          <code id="ep-key-code" class="ep-code mono"></code>
-          <button class="btn small" type="button" data-action="copy" data-target="ep-key-code">Salin</button>
-        </div>
-        <div id="ep-hint" class="hint"></div>
-      </div>
-      <div class="card">
-        <div class="card-head">
-          <div class="card-title">Contoh cURL</div>
-          <button class="btn small" type="button" data-action="copy-curl">Salin</button>
-        </div>
-        <pre id="ep-curl" class="curl mono"></pre>
       </div>
     </section>
 
