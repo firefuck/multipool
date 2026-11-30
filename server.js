@@ -2,7 +2,7 @@ import Fastify from 'fastify';
 import { registerAdminRoutes } from './routes/admin.js';
 import { registerProxyRoutes } from './lib/proxy.js';
 import { stmt, db } from './lib/db.js';
-import { pool } from './lib/pool.js';
+import { pools } from './lib/pool.js';
 
 const PORT = Number(process.env.PORT || 3600);
 const LOG_LEVEL = process.env.LOG_LEVEL || 'info';
@@ -33,13 +33,13 @@ setInterval(() => {
 
 setInterval(() => {
   try {
-    pool.pruneSessions();
+    pools.pruneSessions();
   } catch { /* best effort */ }
 }, 60 * 60 * 1000).unref();
 
 try {
   await app.listen({ port: PORT, host: '0.0.0.0' });
-  app.log.info(`zro-pool listening on :${PORT} (dashboard: /admin, api: /v1)`);
+  app.log.info(`zro-pool listening on :${PORT} (dashboard: /admin, api: /v1 & /p/{slug}/v1)`);
 } catch (err) {
   app.log.error(err);
   process.exit(1);

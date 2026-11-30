@@ -1,6 +1,6 @@
 # Zro Pool — Specification (kontrak internal)
 
-Gateway proxy untuk pool API key zro.moonmath.ai. Satu service Node.js (ESM, tanpa build step).
+Gateway proxy multi-pool: banyak provider OpenAI-compatible (Zro, OpenRouter, Groq, ...), tiap pool punya key upstream sendiri. Satu service Node.js (ESM, tanpa build step).
 Bahasa UI dashboard: **Indonesia**. Komentar kode: Inggris ringkas.
 
 ## Stack & runtime
@@ -14,13 +14,14 @@ Bahasa UI dashboard: **Indonesia**. Komentar kode: Inggris ringkas.
 | PORT | 3600 | Port HTTP |
 | ADMIN_USER | admin | Username dashboard |
 | ADMIN_PASSWORD | admin | Password awal (di-seed kalau settings kosong) |
-| ZRO_BASE_URL | https://zro.moonmath.ai | Origin upstream, TANPA `/v1` |
+| ZRO_BASE_URL | https://zro.moonmath.ai | Base URL pool pertama (`zro`), hanya saat seed awal. Tanpa path versi → `/v1` ditambahkan |
 | DB_PATH | ./data/zro-pool.db | Lokasi file SQLite |
 | TRUST_PROXY | (kosong) | Set `1` kalau di belakang reverse proxy |
 | LOG_LEVEL | info | Log level pino |
 
 ## Semantik inti
-- **Routing mode** (settings `routing_mode`): `affinity` (default) | `no_rotate` | `round_robin`.
+- **Pool** (tabel `pools`): `slug` (`^[a-z0-9][a-z0-9_-]{0,39}$`, bukan `v1/admin/api/healthz`), `name`, `base_url` (termasuk path versi, mis. `https://openrouter.ai/api/v1`; target = base_url + bagian path setelah `/v1`), `auth_style` (`bearer` | `x-api-key`), `enabled`, `routing_mode`, `queue_timeout_ms`, `failback`, `model_patterns` (glob `*`/`?`, per baris/koma, case-insensitive), cache daftar model. Semua setting routing di bawah berlaku **per pool**. Key upstream, sesi affinity (hash termasuk pool id), dan `request_log` terikat ke pool (`pool_id`).
+- **Routing mode** (per pool `routing_mode`): `affinity` (default) | `no_rotate` | `round_robin`.
   - `affinity`: hash sesi (sha256 dari `model` + `messages[0]` (biasanya system) + isi pesan non-system pertama, max 2000 char) dipin ke satu key upstream; kalau key pin lagi cooldown/penuh → pilih key eligible lain & re-pin. Sesi idle > 24 jam di-prune.
   - `no_rotate`: pakai key dengan id terkecil yang eligible (primary). Failover ke berikutnya kalau error. Setting `failback` (default `true`): otomatis balik ke primary setelah cooldown habis; kalau `false`, tetap di key pengganti sampai key itu error.
   - `round_robin`: kursor berputar, pilih eligible berikutnya.
@@ -32,45 +33,51 @@ Bahasa UI dashboard: **Indonesia**. Komentar kode: Inggris ringkas.
 - Retensi `request_log`: 7 hari (prune tiap 10 menit).
 
 ## Endpoint client (OpenAI-compatible)
-- `POST/GET/... /v1/*` → diteruskan ke `ZRO_BASE_URL` + path yang sama, dengan `Authorization: Bearer <upstream key>`.
-- Body diteruskan **byte-identik** (jangan re-serialize) — penting untuk prefix cache.
+- `METHOD /v1/*` dan `METHOD /p/:slug/v1/*` → diteruskan ke `pool.base_url` + path setelah `/v1`, dengan auth upstream sesuai `auth_style`. Path yang keluar dari base path → 400.
+- Pemilihan pool:
+  1. `/p/:slug/v1` → pool itu (404 kalau tidak ada; 403 kalau gateway key khusus pool lain).
+  2. `/v1` + gateway key ber-`pool_id` → pool milik key.
+  3. `/v1` + master key (`pool_id` NULL): `GET /v1/models` → gabungan semua pool aktif `{id:"slug/model", owned_by:slug}`; selain itu dari `model` di body: prefix `slug/` → `model_patterns` → daftar model pool (cache 10 menit, refresh kalau basi) → pool default (`settings.default_pool_id`) → 400.
+- Kalau `model` diawali `slug/` milik pool terpilih, prefix dibuang dan body di-serialize ulang; selain itu body diteruskan **byte-identik** (penting untuk prefix cache).
+- Pool nonaktif → 503 `pool_disabled`; pool tanpa key aktif → 503 `no_upstream_key`.
+- Header response `x-zro-pool: {slug}`.
 - `GET /healthz` → `{ok:true, uptime}` (tanpa auth).
-- Auth: `Authorization: Bearer zrp_...` (gateway key, cek enabled).
-- Error JSON client: 401 key invalid; 429 `{error:{message, type:"rate_limit_error"}}` (antrean timeout); 502 semua upstream gagal.
+- Auth: `Authorization: Bearer zrp_...` (atau `x-api-key: zrp_...`), cek enabled.
+- Error JSON client: 401 key invalid; 403 beda pool; 429 `{error:{message, type:"rate_limit_error"}}` (antrean timeout); 502 semua upstream gagal.
 
-## Admin API (semua JSON, cookie auth `zrp_admin`, HttpOnly SameSite=Lax)
-Kecuali `login`/`logout`, semua butuh cookie valid (401 kalau tidak).
+## Admin API (semua JSON)
+Auth: cookie `zrp_admin` (dashboard) **atau** `Authorization: Bearer zra_...` (token admin). Kecuali `login`/`logout`, semua butuh salah satunya (401 kalau tidak). Gateway key `zrp_` tidak berlaku di sini.
 
-- `POST /admin/api/login` `{user, password}` → 200 `{ok:true}` + Set-Cookie; salah → 401 `{error}`. Rate limit login: 5 gagal per IP → kunci 60s (429).
-- `POST /admin/api/logout` → `{ok:true}` (clear cookie)
-- `GET  /admin/api/session` → `{user}` | 401
-- `POST /admin/api/password` `{old_password, new_password}` (min 4 char) → `{ok:true}`
-- `GET  /admin/api/keys` → `{keys:[{id, label, key_masked, enabled, status, concurrency_limit, inflight, cooldown_remaining_ms, last_error, error_count, total_requests, total_input_tokens, total_output_tokens, total_cached_tokens, cache_hit_rate, last_used_at}]}`
-  - `key_masked`: `sk-abc...wxyz` (4 pertama + 4 terakhir)
-  - `cache_hit_rate`: total_cached/total_input (0 kalau belum ada)
-- `POST /admin/api/keys` `{keys:"baris1\nbaris2", label:""}` → `{added:N, duplicates:N}` (bulk add; abaikan duplikat)
-- `PATCH /admin/api/keys/:id` `{concurrency_limit?, enabled?, label?}` → `{ok:true}` (validasi 1–100)
-- `DELETE /admin/api/keys/:id` → `{ok:true}`
-- `POST /admin/api/keys/:id/reset` → `{ok:true}` (status=active, cooldown=0, error dikosongkan)
-- `GET  /admin/api/gateway-keys` → `{keys:[{id, key, name, enabled, total_requests, created_at}]}` (key FULL, bukan masked)
-- `POST /admin/api/gateway-keys` `{name}` → `{id, key}` (generate `zrp_`+48hex)
-- `PATCH /admin/api/gateway-keys/:id` `{enabled?, name?}` → `{ok:true}`
-- `DELETE /admin/api/gateway-keys/:id` → `{ok:true}`
-- `GET  /admin/api/settings` → `{routing_mode, queue_timeout_ms, failback, upstream_base_url, version}`
-- `PATCH /admin/api/settings` `{routing_mode?, queue_timeout_ms?, failback?}` → `{ok:true}` (routing_mode enum, queue_timeout 1000–300000, failback bool)
-- `GET  /admin/api/stats` →
+- `POST /admin/api/login` `{user, password}` → 200 + Set-Cookie; salah → 401. Rate limit 5 gagal per IP → kunci 60s (429).
+- `POST /admin/api/logout`, `GET /admin/api/session` → `{user}`, `POST /admin/api/password` `{old_password, new_password}` (min 4).
+- Token admin: `GET /admin/api/tokens` → `{tokens:[{id, token_hint, name, last_used_at, created_at}]}` (token hanya disimpan sebagai sha256); `POST /admin/api/tokens` `{name}` → `{id, token}` (`zra_`+48hex, tampil sekali); `DELETE /admin/api/tokens/:id`.
+- Pool:
+  - `GET /admin/api/pools` → `{pools:[{id, slug, name, base_url, auth_style, enabled, routing_mode, queue_timeout_ms, failback, model_patterns, models, models_cached_at, is_default, created_at, live, last24h, cache_hit_rate_24h}]}`
+  - `POST /admin/api/pools` `{slug, base_url, name?, auth_style?, routing_mode?, queue_timeout_ms?, failback?, model_patterns?, enabled?}` → `{id, slug}` (pool pertama otomatis jadi default)
+  - `GET|PATCH|DELETE /admin/api/pools/:id` (DELETE ikut menghapus key upstream & gateway key khusus pool itu)
+  - `POST /admin/api/pools/:id/models/refresh` → `{models}` (502 kalau upstream gagal)
+  - `GET /admin/api/pools/:id/stats` (bentuk sama dengan `/stats`)
+  - `GET /admin/api/pools/:id/keys` → `{keys}`; `POST /admin/api/pools/:id/keys` `{keys:"baris1\nbaris2"|[...], label}` → `{added, duplicates}` (key unik global)
+- Key upstream: `GET /admin/api/keys[?pool_id=]` → `{keys:[{id, pool_id, label, key_masked, enabled, status, concurrency_limit, inflight, cooldown_remaining_ms, last_error, error_count, total_requests, total_input_tokens, total_output_tokens, total_cached_tokens, cache_hit_rate, last_used_at}]}`; `POST /admin/api/keys` `{keys, label, pool_id?}` (default pool kalau kosong); `PATCH /admin/api/keys/:id` `{concurrency_limit?, enabled?, label?}`; `DELETE /admin/api/keys/:id`; `POST /admin/api/keys/:id/reset`.
+- Gateway key: `GET /admin/api/gateway-keys` → `{keys:[{id, key, name, enabled, pool_id, pool_slug, pool_name, scope:"all"|"pool", total_requests, created_at}]}`; `POST` `{name, pool_id: null|id}` → `{id, key, pool_id}`; `PATCH /:id` `{enabled?, name?, pool_id?}`; `DELETE /:id`.
+- `GET /admin/api/settings` → `{default_pool_id, version}`; `PATCH` `{default_pool_id: id|null}`.
+- `GET /admin/api/stats[?pool_id=]` →
 ```json
 {
+  "pool_id": null,
   "today":   {"requests":0,"input_tokens":0,"output_tokens":0,"cached_tokens":0,"errors":0},
   "last24h": {"requests":0,"input_tokens":0,"output_tokens":0,"cached_tokens":0,"errors":0},
-  "totals":  {"requests":0,"input_tokens":0,"output_tokens":0,"cached_tokens":0},
+  "totals":  {"requests":0,"input_tokens":0,"output_tokens":0,"cached_tokens":0,"errors":0},
   "cache_hit_rate_24h": 0.0,
   "hourly":  [{"hour":"2026-11-03T14:00:00.000Z","requests":0,"tokens":0}],
-  "live":    {"inflight":0,"queued":0,"active_keys":0,"cooldown_keys":0,"dead_keys":0},
-  "top_models": [{"model":"glm-5.3","requests":0,"tokens":0}]
+  "live":    {"inflight":0,"queued":0,"total_keys":0,"active_keys":0,"cooldown_keys":0,"dead_keys":0,"paused_keys":0},
+  "top_models": [{"model":"glm-5.3","requests":0,"tokens":0}],
+  "pools": ["... hanya tanpa pool_id: sama seperti GET /pools ..."]
 }
 ```
-  (`hourly` = 24 bucket terakhir, `tokens` = input+output)
+
+## Migrasi dari v1
+Database v1 (tanpa kolom `pool_id`) dimigrasi otomatis saat start: kolom ditambah, semua key/log lama → pool id 1 (`zro`, base URL dari `ZRO_BASE_URL`, routing dari settings lama), gateway key lama tetap khusus pool 1.
 
 ## Static dashboard
 - `GET /admin` → `public/index.html`; `GET /admin/app.js`, `/admin/style.css` (content-type benar, no-cache). 404 kalau file lain.
