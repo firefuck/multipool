@@ -1548,9 +1548,9 @@ function termStop() {
 function renderTermCmds() {
   const o = window.location.origin;
   const tok = state.termToken || 'mtpa_TOKEN_ANDA';
-  $('#cmd-tui').textContent = `MTP_URL=${o} MTP_TOKEN=${tok} node tools/tui.mjs`;
-  $('#cmd-docker').textContent = `docker compose exec -e MTP_URL=http://127.0.0.1:3600 -e MTP_TOKEN=${tok} multipool node tools/tui.mjs`;
-  $('#cmd-plain').textContent = `MTP_URL=${o} MTP_TOKEN=${tok} node tools/tui.mjs --plain --errors | tee error.log`;
+  $('#cmd-tui').textContent = `MTP_URL=${o} MTP_TOKEN=${tok} multipool tui`;
+  $('#cmd-docker').textContent = `docker compose exec -e MTP_URL=http://127.0.0.1:3600 -e MTP_TOKEN=${tok} multipool multipool tui`;
+  $('#cmd-plain').textContent = `MTP_URL=${o} MTP_TOKEN=${tok} multipool tui --plain --errors | tee error.log`;
   $('#cmd-curl').textContent = `curl -N ${o}/admin/api/logs/stream \\\n  -H "Authorization: Bearer ${tok}"`;
   $('#term-token-hint').textContent = state.termToken ? 'token baru sudah disisipkan — salin sekarang, tidak ditampilkan lagi' : 'token disisipkan ke perintah di bawah';
 }

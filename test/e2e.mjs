@@ -74,7 +74,8 @@ rmSync(DB + '-wal', { force: true });
 rmSync(DB + '-shm', { force: true });
 
 start('node', ['test/mock-upstream.js'], { MOCK_PORT: String(MOCK_PORT) });
-start('node', ['server.js'], {
+// E2E_SERVER=<path> runs the suite against another build (default: the release binary)
+start(process.env.E2E_SERVER || './target/release/multipool', [], {
   PORT: '3601',
   ZRO_BASE_URL: `http://127.0.0.1:${MOCK_PORT}`,
   DB_PATH: DB,

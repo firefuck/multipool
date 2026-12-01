@@ -1,11 +1,13 @@
 # multipool — Specification (kontrak internal)
 
-Gateway proxy multi-pool: banyak provider OpenAI-compatible (Zro, OpenRouter, Groq, ...), tiap pool punya key upstream sendiri. Satu service Node.js (ESM, tanpa build step).
+Gateway proxy multi-pool: banyak provider OpenAI-compatible (Zro, OpenRouter, Groq, ...), tiap pool punya key upstream sendiri. Satu binary Rust (v3; v2.x = Node.js — perilaku & skema identik).
 Bahasa UI dashboard: **Indonesia**. Komentar kode: Inggris ringkas.
 
 ## Stack & runtime
-- Node.js >= 20 (di mesin dev: v24). ESM (`"type":"module"`).
-- Dependencies HANYA: `fastify`, `better-sqlite3`. Mock upstream & e2e test: **node builtins saja** (http, child_process, assert). Dashboard: **zero dependency** (vanilla HTML/CSS/JS, tanpa CDN).
+- Rust (edition 2021): axum 0.7, tokio, reqwest (rustls), rusqlite (SQLite bundled, WAL + `synchronous=NORMAL`), rust-embed (dashboard di dalam binary), crossterm (TUI).
+- Modul: `src/db.rs` (skema & migrasi), `auth.rs` (scrypt N=16384 r=8 p=1 64B — kompatibel hash Node, sesi HMAC, token admin), `pool.rs` (KeyPool; lease dilepas otomatis saat drop), `adapters.rs` (format & terjemahan), `proxy.rs`, `oauth.rs`, `admin.rs`, `logbus.rs`, `tui.rs`, `main.rs`.
+- Subcommand: `multipool` (server), `multipool tui`, `multipool healthcheck`, `--version`, `--help`.
+- Mock upstream & e2e test: **node builtins saja** (http, child_process, assert). Dashboard: **zero dependency** (vanilla HTML/CSS/JS, tanpa CDN).
 - Storage: SQLite di `DB_PATH` (default `./data/multipool.db`).
 
 ## Environment variables
@@ -97,7 +99,7 @@ Auth: cookie `mtp_admin` (dashboard) **atau** `Authorization: Bearer mtpa_...` (
   - Access token dibuat ulang bila tersisa < 60 dtk (satu refresh per key sekaligus). Upstream 401/403 pada key OAuth → paksa refresh sekali dalam request itu lalu ulang; refresh ditolak (`invalid_grant`/`invalid_client`/401) → key `dead`.
   - `GET /admin/api/oauth/presets` · `GET|POST /admin/api/oauth/clients` (secret tidak pernah dikembalikan; `client_secret_set`, `client_secret_hint`) · `PATCH|DELETE /admin/api/oauth/clients/:id` (DELETE ditolak 400 bila masih ada akun) · `POST /admin/api/oauth/clients/:id/connect {pool_id, label?, refresh_token?}` · `POST /admin/api/oauth/clients/:id/authorize {pool_id, label?}` → `{url, redirect_uri}` (PKCE S256, state acak sekali pakai, 10 menit) · `GET /admin/oauth/callback?code&state` (HTML, `postMessage({type:'mtp-oauth', ok})` ke opener) · `GET /admin/api/oauth/accounts` · `POST /admin/api/keys/:id/oauth/refresh`.
   - Redirect URI = `PUBLIC_URL` atau `{protocol}://{host}` request + `/admin/oauth/callback`.
-- **TUI** `tools/tui.mjs` (node builtins saja): `MTP_URL`, `MTP_TOKEN` (mtpa_), `--pool`, `--errors`, `--history`, `--plain`.
+- **TUI** `multipool tui`: `MTP_URL`, `MTP_TOKEN` (mtpa_; fallback `ZRP_*`), `--pool`, `--errors`, `--history`, `--plain`.
 
 ## Migrasi dari v1
 Database v2.0 → v2.1: kolom `api_format` (default `openai`) & `auth_name` ditambah; `auth_style = 'x-api-key'` → `header` + `x-api-key`.
@@ -119,7 +121,7 @@ Database v1 (tanpa kolom `pool_id`) dimigrasi otomatis saat start: kolom ditamba
 - `GET /v1/models` → `{"object":"list","data":[{"id":"glm-5.3"},{"id":"glm-5.3-air"}]}`
 
 ## E2E test (`test/e2e.mjs`) — node builtins ONLY
-Spawn `node test/mock-upstream.js` (MOCK_PORT=3701) + `node server.js` (PORT=3601, ZRO_BASE_URL=http://127.0.0.1:3701, DB_PATH=./data/test-e2e.db — hapus dulu file db lama, ADMIN_PASSWORD=admin), jalankan skenario, kill children di akhir (exit code 0 = semua pass):
+Spawn `node test/mock-upstream.js` (MOCK_PORT=3701) + binary `E2E_SERVER` (default `./target/release/multipool`; PORT=3601, ZRO_BASE_URL=http://127.0.0.1:3701, DB_PATH=./data/test-e2e.db — hapus dulu file db lama, ADMIN_PASSWORD=admin), jalankan skenario, kill children di akhir (exit code 0 = semua pass):
 1. Login salah → 401; `admin/admin` → 200 + cookie
 2. Bulk add 5 key mock: `sk-normal-aaa`, `sk-normal-bbb`, `sk-ratelimit-ccc`, `sk-unauth-ddd`, `sk-warm-eee` → added 5
 3. Create gateway key → mulai `mtp_`
@@ -130,9 +132,3 @@ Spawn `node test/mock-upstream.js` (MOCK_PORT=3701) + `node server.js` (PORT=360
 8. PATCH settings routing_mode → `round_robin` lalu balik `affinity` → ok
 9. POST /admin/api/password (admin→baru123) → password lama gagal login, baru sukses; kembalikan ke admin
 10. GET /healthz → 200
-
-## Kepemilikan file (jangan sentuh milik orang lain!)
-- Backend (ditulis pemilik proyek): `server.js`, `lib/*.js`, `routes/*.js`, `package.json`, `.gitignore`
-- Subagent A: `public/index.html`, `public/app.js`, `public/style.css`
-- Subagent B: `test/mock-upstream.js`, `test/e2e.mjs`
-- Subagent C: `Dockerfile`, `.dockerignore`, `docker-compose.yml`, `.env.example`, `README.md`, `deploy/multipool.service`, `deploy/Caddyfile`

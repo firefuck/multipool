@@ -1,49 +1,41 @@
 # syntax=docker/dockerfile:1
 
-###############################################################################
-# Stage 1 — deps: install production dependencies.
-# Toolchain native (python3/make/g++) hanya fallback kalau better-sqlite3
-# tidak punya prebuilt binary untuk platform ini; stage ini dibuang,
-# jadi image final tetap ramping.
-###############################################################################
-FROM node:20-bookworm-slim AS deps
-WORKDIR /app
-
-RUN apt-get update \
-    && apt-get install -y --no-install-recommends python3 make g++ \
-    && rm -rf /var/lib/apt/lists/*
-
-# package-lock.json* : lock file mungkin belum ada — glob membuat COPY tetap valid.
-COPY package.json package-lock.json* ./
-
-RUN npm install --omit=dev && npm cache clean --force
+# Builder image is overridable, e.g. when Docker Hub rate-limits:
+#   docker build --build-arg RUST_IMAGE=public.ecr.aws/docker/library/rust:1-bookworm .
+ARG RUST_IMAGE=rust:1-bookworm
 
 ###############################################################################
-# Stage 2 — runtime: image final bersih, non-root, dengan healthcheck.
+# Stage 1 — build: compile the release binary (dashboard + SQLite are embedded).
 ###############################################################################
-FROM node:20-bookworm-slim
-ENV NODE_ENV=production \
-    DB_PATH=/data/multipool.db
-WORKDIR /app
+FROM ${RUST_IMAGE} AS build
+WORKDIR /src
 
-COPY --from=deps /app/node_modules ./node_modules
-COPY package.json package-lock.json* ./
-COPY server.js ./
-COPY lib/ ./lib/
-COPY routes/ ./routes/
+# cache dependencies separately from the app code
+COPY Cargo.toml Cargo.lock ./
+RUN mkdir src && echo 'fn main() {}' > src/main.rs \
+    && cargo build --release --locked \
+    && rm -rf src target/release/deps/multipool* target/release/multipool
+
+COPY src/ ./src/
 COPY public/ ./public/
-COPY tools/ ./tools/
+RUN cargo build --release --locked \
+    && mkdir -p /out/data
 
-# User `node` adalah user non-root bawaan image resmi Node.
-# /data = lokasi SQLite (titik mount volume) supaya DB bertahan rebuild.
-RUN mkdir -p /data \
-    && chown -R node:node /app /data
-USER node
-
+###############################################################################
+# Stage 2 — runtime: distroless (glibc, no shell), non-root, ~50 MB total.
+###############################################################################
+FROM gcr.io/distroless/cc-debian12:nonroot
+ENV DB_PATH=/data/multipool.db \
+    PORT=3600
+WORKDIR /app
+COPY --from=build /src/target/release/multipool /usr/local/bin/multipool
+# /data = SQLite location, owned by nonroot so a fresh named volume is writable
+COPY --from=build --chown=nonroot:nonroot /out/data /data
 VOLUME /data
 EXPOSE 3600
+USER nonroot
 
-HEALTHCHECK --interval=30s --timeout=5s --start-period=20s --retries=3 \
-  CMD node -e "fetch('http://127.0.0.1:'+(process.env.PORT||3600)+'/healthz').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"
+HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
+  CMD ["/usr/local/bin/multipool", "healthcheck"]
 
-CMD ["node", "server.js"]
+ENTRYPOINT ["/usr/local/bin/multipool"]

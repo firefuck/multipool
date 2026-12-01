@@ -4,6 +4,19 @@
 
 > ⚠️ **Peringatan penting:** pooling / multi-akun key berpotensi melanggar Terms of Service provider. Lihat bagian [Keamanan & Catatan](#-keamanan--catatan).
 
+## 🦀 v3 — Rust
+
+Sejak v3, multipool adalah **satu binary Rust** (axum + tokio + SQLite bawaan). Dashboard, database, dan TUI ada di dalam binary itu — tidak perlu Node.js, `node_modules`, atau compiler di server.
+
+| | Node (v2.3) | Rust (v3) |
+|---|---|---|
+| Deploy | Node 20 + `npm install` (better-sqlite3 native) | satu file ~10 MB |
+| Memori (diam / beban) | ±80 / 185 MB | ±9 / 19 MB |
+| Throughput (mock lokal, 50 klien) | ±1.900 req/s | ±3.600 req/s |
+| Latensi p50 / p99 (mock lokal) | 24 / 61 ms | 13 / 31 ms |
+
+Angka dari pengukuran kasar di satu mesin 4 core dengan upstream tiruan — di produksi latensi didominasi provider. Perilaku, API, dan format database **identik** dengan v2.3: test e2e yang sama (37 skenario) lulus, dan file database dari versi Node langsung bisa dipakai (password, key, statistik ikut).
+
 ## 🔁 Upgrade dari zro-pool
 
 Nama proyek berubah dari *zro-pool* menjadi **multipool**. Yang lama tetap jalan:
@@ -115,13 +128,13 @@ Diatur per provider di *Provider → Pengaturan → Optimasi cache*, atau `PATCH
 
 ```bash
 # buat token admin (Setting → API & Token, atau tombol "Buat token TUI" di tab Terminal)
-MTP_URL=https://pool.example.com MTP_TOKEN=mtpa_... node tools/tui.mjs
-docker compose exec -e MTP_URL=http://127.0.0.1:3600 -e MTP_TOKEN=mtpa_... multipool node tools/tui.mjs
-node tools/tui.mjs --plain --errors | tee error.log      # mode baris, untuk grep / file
+MTP_URL=https://pool.example.com MTP_TOKEN=mtpa_... multipool tui
+docker compose exec -e MTP_URL=http://127.0.0.1:3600 -e MTP_TOKEN=mtpa_... multipool multipool tui
+multipool tui --plain --errors | tee error.log           # mode baris, untuk grep / file
 curl -N https://pool.example.com/admin/api/logs/stream -H "Authorization: Bearer mtpa_..."
 ```
 
-TUI (tanpa dependency) menampilkan tabel provider (key aktif/cooldown/dead, inflight/antre, request & error 24 jam, cache, token) dan log live. Tombol: `q` keluar · `p` ganti provider · `e` error saja · `spasi` jeda · `c` bersihkan · `↑↓ PgUp PgDn` gulir · `r` sambung ulang.
+TUI (subcommand `multipool tui`, ikut di binary yang sama) menampilkan tabel provider (key aktif/cooldown/dead, inflight/antre, request & error 24 jam, cache, token) dan log live. Tombol: `q` keluar · `p` ganti provider · `e` error saja · `spasi` jeda · `c` bersihkan · `↑↓ PgUp PgDn` gulir · `r` sambung ulang.
 
 ## 🔐 OAuth Upstream (v2.3)
 
@@ -147,12 +160,12 @@ Gateway menyimpan refresh token, membuat access token sebelum kedaluwarsa, dan s
 
 ## 🚀 Quickstart (lokal)
 
-Prasyarat: **Node.js >= 20**.
+Prasyarat: **Rust >= 1.80** (`rustup`), atau pakai Docker (lihat bawah).
 
 ```bash
-node -v          # harus >= 20
-npm install
-npm start
+cargo build --release
+./target/release/multipool              # dashboard + API di :3600
+./target/release/multipool --help       # subcommand: tui, healthcheck
 ```
 
 Lalu:
@@ -223,6 +236,8 @@ git clone <repo-anda> multipool && cd multipool   # atau rsync kode ke VPS
 cp .env.example .env
 nano .env                # WAJIB: ganti ADMIN_PASSWORD
 docker compose up -d --build
+# kena rate limit Docker Hub? ganti image builder:
+# docker compose build --build-arg RUST_IMAGE=public.ecr.aws/docker/library/rust:1-bookworm
 ```
 
 - Dashboard: `http://VPS-IP:3600/admin` (login `admin`/`admin` — **GANTI SEGERA**).
@@ -231,7 +246,7 @@ docker compose up -d --build
 
 ### systemd + Caddy (HTTPS otomatis)
 
-1. Ikuti langkah install di komentar atas [`deploy/multipool.service`](deploy/multipool.service) (ringkas: install Node 20, taruh kode di `/opt/multipool`, `npm install --omit=dev`, buat user `multipool`, salin `.env`, `systemctl enable --now multipool`).
+1. Ikuti langkah install di komentar atas [`deploy/multipool.service`](deploy/multipool.service) (ringkas: `cargo build --release`, pasang binary ke `/usr/local/bin/multipool`, buat user `multipool`, salin `.env` ke `/opt/multipool`, `systemctl enable --now multipool`).
 2. Pasang Caddy, arahkan DNS domain ke VPS, lalu pakai [`deploy/Caddyfile`](deploy/Caddyfile):
 
    ```bash
@@ -274,10 +289,10 @@ Definisi **eligible**: enabled, status tidak `dead`, tidak sedang cooldown, dan 
 ## 🧪 Testing
 
 ```bash
-npm test
+npm test        # = cargo build --release && node test/e2e.mjs
 ```
 
-Suite e2e ini **spawn mock upstream sendiri** (`test/mock-upstream.js`, pure `node:http`) plus instance server sungguhan — **tanpa key asli, tanpa internet**. Skenario mencakup: login, bulk add, distribusi request, 429/401 handling (cooldown & dead), streaming SSE + pencatatan usage, antrean saat concurrency penuh, ganti mode routing, ganti password, `/healthz`, plus multi-pool: pool kedua, key khusus pool (403 ke pool lain), auto-routing master key (prefix/pola/daftar model/default), `/v1/models` gabungan, token admin `mtpa_`, stats per pool, nonaktif & hapus pool, plus non-OpenAI: terjemahan Anthropic & Gemini (non-stream, streaming, tool calling bolak-balik, usage/cache, error), passthrough native (`/messages`, `generateContent`), key Gemini mati via 400, dan pool generic dengan auth query param + failover 402; v2.3: breakpoint `cache_control` otomatis + cache write, `prompt_cache_key`, sticky wait affinity, log terbaru & stream SSE, OAuth client credentials / refresh token (401 → refresh & ulang) / authorization code + PKCE. Exit code `0` = semua pass.
+Suite e2e (Node, builtins saja — hanya untuk test) **spawn mock upstream sendiri** (`test/mock-upstream.js`, pure `node:http`) plus binary `target/release/multipool` sungguhan (`E2E_SERVER=<path>` untuk build lain) — **tanpa key asli, tanpa internet**. Skenario mencakup: login, bulk add, distribusi request, 429/401 handling (cooldown & dead), streaming SSE + pencatatan usage, antrean saat concurrency penuh, ganti mode routing, ganti password, `/healthz`, plus multi-pool: pool kedua, key khusus pool (403 ke pool lain), auto-routing master key (prefix/pola/daftar model/default), `/v1/models` gabungan, token admin `mtpa_`, stats per pool, nonaktif & hapus pool, plus non-OpenAI: terjemahan Anthropic & Gemini (non-stream, streaming, tool calling bolak-balik, usage/cache, error), passthrough native (`/messages`, `generateContent`), key Gemini mati via 400, dan pool generic dengan auth query param + failover 402; v2.3: breakpoint `cache_control` otomatis + cache write, `prompt_cache_key`, sticky wait affinity, log terbaru & stream SSE, OAuth client credentials / refresh token (401 → refresh & ulang) / authorization code + PKCE. Exit code `0` = semua pass.
 
 ## 🔐 Keamanan & Catatan
 
