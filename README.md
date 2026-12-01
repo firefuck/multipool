@@ -133,6 +133,18 @@ Untuk API yang **resmi** menerima token OAuth2 — mis. **Google Vertex AI / Gem
 
 Gateway menyimpan refresh token, membuat access token sebelum kedaluwarsa, dan sekali lagi bila upstream membalas 401. Akun OAuth ikut rotasi, failover, affinity, dan statistik seperti API key biasa. Tidak ada preset yang meminjam client ID aplikasi lain untuk memakai kuota langganan konsumen.
 
+## ⚡ Performa & Latensi
+
+Gateway menambah overhead sesedikit mungkin di jalur request:
+
+- **Koneksi upstream selalu hangat**: koneksi keep-alive dipakai ulang (idle 60–90 dtk), TCP_NODELAY, dan tiap `WARMUP_INTERVAL_MS` gateway mengirim `OPTIONS` ringan ke origin tiap provider aktif, supaya request pertama setelah sepi tidak bayar handshake TCP+TLS lagi.
+- **Daftar model tidak pernah menahan request**: cache yang basi dipakai langsung lalu diperbarui di background (plus refresher tiap 60 dtk). Hanya pool yang belum pernah punya daftar model yang ditunggu sekali.
+- **Key macet cepat ditinggal**: request stream yang tidak dapat header respons dalam `STREAM_FIRST_BYTE_TIMEOUT_MS` → key di-cooldown dan request pindah ke key lain. Connect yang gagal dibatasi `UPSTREAM_CONNECT_TIMEOUT_MS`.
+- **Token OAuth diperbarui sebelum habis** (≤ 5 menit sebelum kedaluwarsa), di background.
+- **Tulis database di luar jalur request**: log request, counter pemakaian dan pin affinity dikumpulkan lalu ditulis per batch dalam satu transaksi. Endpoint admin selalu menunggu antrean tertulis dulu, jadi dashboard tetap akurat.
+- **Lookup gateway key & pin affinity dari memori** (cache gateway key 30 dtk, dibersihkan setiap ada perubahan di admin).
+- **Streaming tanpa buffer**: respons stream membawa `X-Accel-Buffering: no` (nginx) — untuk Caddy pakai `flush_interval -1` (lihat `deploy/Caddyfile`).
+
 ## 🧷 Provider Custom & Header Tambahan
 
 Provider apa pun bisa ditambahkan lewat preset **Custom…** (tab Provider → **+ Baru**): isi slug, nama, base URL, format API (`openai` / `anthropic` / `gemini` / `generic`), dan cara kirim key (Bearer, header custom, atau query param).
@@ -271,6 +283,9 @@ docker compose up -d --build
 | `TRUST_PROXY` | (kosong) | Set `1` kalau di belakang reverse proxy |
 | `LOG_LEVEL` | `info` | Log level pino |
 | `LOG_RETENTION_DAYS` | `30` | Lama `request_log` disimpan (dipakai grafik pemakaian) |
+| `STREAM_FIRST_BYTE_TIMEOUT_MS` | `30000` | Request stream: kalau upstream belum mengirim header respons selama ini, key dianggap macet → cooldown & pindah ke key lain. `0` = mati |
+| `UPSTREAM_CONNECT_TIMEOUT_MS` | `5000` | Batas waktu membuka koneksi TCP/TLS ke upstream (gagal → failover) |
+| `WARMUP_INTERVAL_MS` | `20000` | Interval menjaga koneksi ke tiap provider tetap hangat. `0` = mati |
 | `PUBLIC_URL` | (otomatis) | URL publik dashboard untuk redirect URI OAuth, mis. `https://pool.example.com` |
 
 Lihat [`.env.example`](.env.example) untuk contoh + komentar lengkap.
@@ -293,7 +308,9 @@ Definisi **eligible**: enabled, status tidak `dead`, tidak sedang cooldown, dan 
 npm test
 ```
 
-Suite e2e ini **spawn mock upstream sendiri** (`test/mock-upstream.js`, pure `node:http`) plus instance server sungguhan — **tanpa key asli, tanpa internet**. Skenario mencakup: login, bulk add, distribusi request, 429/401 handling (cooldown & dead), streaming SSE + pencatatan usage, antrean saat concurrency penuh, ganti mode routing, ganti password, `/healthz`, plus multi-pool: pool kedua, key khusus pool (403 ke pool lain), auto-routing master key (prefix/pola/daftar model/default), `/v1/models` gabungan, token admin `mtpa_`, stats per pool, nonaktif & hapus pool, plus non-OpenAI: terjemahan Anthropic & Gemini (non-stream, streaming, tool calling bolak-balik, usage/cache, error), passthrough native (`/messages`, `generateContent`), key Gemini mati via 400, dan pool generic dengan auth query param + failover 402; v2.3: breakpoint `cache_control` otomatis + cache write, `prompt_cache_key`, sticky wait affinity, log terbaru & stream SSE, OAuth client credentials / refresh token (401 → refresh & ulang) / authorization code + PKCE. Exit code `0` = semua pass.
+Suite e2e ini **spawn mock upstream sendiri** (`test/mock-upstream.js`, pure `node:http`) plus instance server sungguhan — **tanpa key asli, tanpa internet**. Skenario mencakup: login, bulk add, distribusi request, 429/401 handling (cooldown & dead), streaming SSE + pencatatan usage, antrean saat concurrency penuh, ganti mode routing, ganti password, `/healthz`, plus multi-pool: pool kedua, key khusus pool (403 ke pool lain), auto-routing master key (prefix/pola/daftar model/default), `/v1/models` gabungan, token admin `mtpa_`, stats per pool, nonaktif & hapus pool, plus non-OpenAI: terjemahan Anthropic & Gemini (non-stream, streaming, tool calling bolak-balik, usage/cache, error), passthrough native (`/messages`, `generateContent`), key Gemini mati via 400, dan pool generic dengan auth query param + failover 402; v2.3: breakpoint `cache_control` otomatis + cache write, `prompt_cache_key`, sticky wait affinity, log terbaru & stream SSE, OAuth client credentials / refresh token (401 → refresh & ulang) / authorization code + PKCE, header tambahan per provider, dan key yang menggantung saat stream (failover dalam `STREAM_FIRST_BYTE_TIMEOUT_MS`). Exit code `0` = semua pass.
+
+Suite yang sama bisa dijalankan terhadap build lain, mis. binary Rust dari [`firefuck/MTP`](https://github.com/firefuck/MTP): `E2E_SERVER=/path/ke/MTP/target/release/multipool npm test`.
 
 ## 🔐 Keamanan & Catatan
 

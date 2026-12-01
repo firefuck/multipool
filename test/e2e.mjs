@@ -74,7 +74,10 @@ rmSync(DB + '-wal', { force: true });
 rmSync(DB + '-shm', { force: true });
 
 start('node', ['test/mock-upstream.js'], { MOCK_PORT: String(MOCK_PORT) });
-start('node', ['server.js'], {
+// E2E_SERVER=/path/to/binary runs the same suite against another build (e.g. the Rust gateway)
+const [srvCmd, srvArgs] = process.env.E2E_SERVER ? [process.env.E2E_SERVER, []] : ['node', ['server.js']];
+start(srvCmd, srvArgs, {
+  STREAM_FIRST_BYTE_TIMEOUT_MS: '1500',
   PORT: '3601',
   ZRO_BASE_URL: `http://127.0.0.1:${MOCK_PORT}`,
   DB_PATH: DB,
@@ -795,6 +798,27 @@ try {
     assert.equal(sw.status, 400, 'header tambahan tidak boleh menimpa header key');
     assert.equal((await patch('')).status, 200);
     assert.deepEqual((await api(`/admin/api/pools/${ids.xh}`)).json.extra_headers, {});
+  });
+
+  await step('39. key upstream menggantung (stream) → failover cepat ke key lain, key itu cooldown', async () => {
+    const c = await api('/admin/api/pools', { method: 'POST', body: { slug: 'hg', base_url: `http://127.0.0.1:${MOCK_PORT}/b/v1`, routing_mode: 'no_rotate' } });
+    assert.equal(c.status, 200, c.text);
+    await api(`/admin/api/pools/${c.json.id}/keys`, { method: 'POST', body: { keys: 'sk-hang-1\nsk-ok-2' } });
+    const t0 = Date.now();
+    const res = await fetch(`${GW}/v1/chat/completions`, {
+      method: 'POST', signal: AbortSignal.timeout(10000),
+      headers: { 'content-type': 'application/json', authorization: `Bearer ${gwKey}` },
+      body: JSON.stringify({ model: 'hg/qwen-3', stream: true, messages: [{ role: 'user', content: 'halo?' }] }),
+    });
+    const text = await res.text();
+    const ms = Date.now() - t0;
+    assert.equal(res.status, 200, text);
+    assert.ok(ms < 5000, `failover harus cepat (≈1.5 dtk), nyatanya ${ms} ms`);
+    assert.ok(text.includes('[DONE]'), 'stream dari key kedua selesai');
+    const keys = (await api(`/admin/api/pools/${c.json.id}/keys`)).json.keys;
+    const hang = keys.reduce((a, k) => (k.id < a.id ? k : a)); // sk-hang-1 was added first
+    assert.equal(hang.status, 'cooldown', JSON.stringify(hang));
+    assert.match(hang.last_error, /tidak merespons/);
   });
 } finally {
   for (const p of children) {

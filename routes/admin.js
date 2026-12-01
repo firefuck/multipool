@@ -13,7 +13,8 @@ import {
   OAUTH_PRESETS, GRANT_TYPES, listClients, getClient, clientKeyCount, listAccounts, createClientRow, updateClientRow,
   deleteClientRow, connectDirect, insertOAuthKey, startAuthorization, finishAuthorization, refreshKey, maskToken,
 } from '../lib/oauth.js';
-import { VERSION, refreshModels, cachedModels } from '../lib/proxy.js';
+import { VERSION, refreshModels, cachedModels, clearGatewayCache } from '../lib/proxy.js';
+import { flush as flushWrites } from '../lib/writer.js';
 import { API_FORMATS, AUTH_STYLES, FORMAT_AUTH_DEFAULTS, usesModels, parseExtraHeaders } from '../lib/adapters.js';
 
 const publicDir = join(dirname(fileURLToPath(import.meta.url)), '..', 'public');
@@ -373,6 +374,11 @@ export function registerAdminRoutes(app) {
     const user = readAdminUser(request);
     if (!user) return reply.code(401).send({ error: 'belum login' });
     request.adminUser = user;
+    flushWrites(); // queued request logs / pins land first, so every admin read is exact
+  });
+  // any admin change may touch gateway keys: drop the proxy's lookup cache
+  app.addHook('onResponse', async (request) => {
+    if (request.method !== 'GET' && request.url.startsWith('/admin/api/')) clearGatewayCache();
   });
 
   const notFound = (reply, what = 'data') => reply.code(404).send({ error: `${what} tidak ditemukan` });

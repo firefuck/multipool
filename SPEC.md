@@ -19,6 +19,9 @@ Bahasa UI dashboard: **Indonesia**. Komentar kode: Inggris ringkas.
 | TRUST_PROXY | (kosong) | Set `1` kalau di belakang reverse proxy |
 | LOG_LEVEL | info | Log level pino |
 | LOG_RETENTION_DAYS | 30 | Retensi request_log (hari) |
+| STREAM_FIRST_BYTE_TIMEOUT_MS | 30000 | Batas tunggu header respons upstream untuk request stream; lewat → `server` failure + failover (0 = mati) |
+| UPSTREAM_CONNECT_TIMEOUT_MS | 5000 | Batas connect TCP/TLS ke upstream |
+| WARMUP_INTERVAL_MS | 20000 | Interval warmup koneksi upstream (0 = mati) |
 | PUBLIC_URL | (otomatis) | URL publik untuk redirect URI OAuth |
 
 ## Semantik inti
@@ -98,6 +101,15 @@ Auth: cookie `mtp_admin` (dashboard) **atau** `Authorization: Bearer mtpa_...` (
   - `GET /admin/api/oauth/presets` · `GET|POST /admin/api/oauth/clients` (secret tidak pernah dikembalikan; `client_secret_set`, `client_secret_hint`) · `PATCH|DELETE /admin/api/oauth/clients/:id` (DELETE ditolak 400 bila masih ada akun) · `POST /admin/api/oauth/clients/:id/connect {pool_id, label?, refresh_token?}` · `POST /admin/api/oauth/clients/:id/authorize {pool_id, label?}` → `{url, redirect_uri}` (PKCE S256, state acak sekali pakai, 10 menit) · `GET /admin/oauth/callback?code&state` (HTML, `postMessage({type:'mtp-oauth', ok})` ke opener) · `GET /admin/api/oauth/accounts` · `POST /admin/api/keys/:id/oauth/refresh`.
   - Redirect URI = `PUBLIC_URL` atau `{protocol}://{host}` request + `/admin/oauth/callback`.
 - **TUI** `tools/tui.mjs` (node builtins saja): `MTP_URL`, `MTP_TOKEN` (mtpa_), `--pool`, `--errors`, `--history`, `--plain`.
+
+## Performa & latensi
+- Klien HTTP upstream: keep-alive (pool idle ≥ 60 dtk), TCP_NODELAY, `UPSTREAM_CONNECT_TIMEOUT_MS`. Warmup tiap `WARMUP_INTERVAL_MS` ke origin setiap pool aktif yang punya key usable.
+- Request dengan `stream: true`: header respons upstream harus datang dalam `STREAM_FIRST_BYTE_TIMEOUT_MS`; kalau tidak → `mark_failure(server, "upstream tidak merespons dalam Xs")` (cooldown 15 dtk) lalu failover ke key berikutnya.
+- Daftar model: `models_cached_at = 0` → diambil dan ditunggu; basi (> 10 menit) → cache lama dipakai, refresh di background (dedupe per pool); refresher berkala tiap 60 dtk.
+- OAuth: token yang kedaluwarsa ≤ 5 menit lagi diperbarui di background tiap 30 dtk.
+- `request_log`, counter `upstream_keys`/`gateway_keys` dan `sessions` ditulis asinkron per batch (satu transaksi). Event log live dipublikasikan setelah baris tertulis (dengan `id`). Setiap request `/admin/api/*` yang terautentikasi menunggu antrean kosong dulu; antrean juga ditulis saat shutdown.
+- Cache gateway key di memori (TTL 30 dtk, hanya key yang ditemukan); dikosongkan setiap request admin non-GET. Pin affinity dicache di memori (sumber permanen tetap tabel `sessions`, prune 24 jam).
+- Respons stream membawa `X-Accel-Buffering: no`.
 
 ## Header tambahan per provider
 - Kolom `pools.extra_headers` (JSON objek, default `{}`); `GET /admin/api/pools*` → `extra_headers: {"Nama": "nilai"}`.

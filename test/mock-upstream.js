@@ -35,6 +35,7 @@ function sendJson(res, status, payload, extraHeaders = {}) {
 // Optional path prefix simulates a second provider: /b/v1/... → provider "b".
 const MODELS = { root: ['glm-5.3', 'glm-5.3-air'], b: ['llama-4', 'qwen-3'] };
 // headers echoed back so tests can check per-provider extra headers
+const MODELS_DELAY_MS = Number(process.env.MOCK_MODELS_DELAY_MS || 0);
 const ECHO_HEADERS = ['x-org-id', 'x-title', 'http-referer', 'api-version', 'x-tenant'];
 const pickHeaders = (req) => Object.fromEntries(ECHO_HEADERS.filter((h) => req.headers[h] != null).map((h) => [h, req.headers[h]]));
 let lastModelsHeaders = {};
@@ -68,6 +69,7 @@ async function handleChat(req, res, raw, provider = 'root') {
       return sendJson(res, 500, { error: { message: `flaky failure #${n}` } });
     }
   }
+  if (key.includes('hang')) return new Promise(() => {}); // never answers (tests fast failover)
   if (key.includes('slow')) {
     await sleep(1200);
   }
@@ -333,7 +335,14 @@ function handleOAuthUpstream(req, res, pathname, raw) {
   return sendJson(res, 404, { error: 'not found' });
 }
 
-const server = http.createServer((req, res) => {
+const CONN_DELAY_MS = Number(process.env.MOCK_CONN_DELAY_MS || 0);
+const seenSockets = new WeakSet();
+
+const server = http.createServer(async (req, res) => {
+  if (CONN_DELAY_MS && !seenSockets.has(req.socket)) {
+    seenSockets.add(req.socket);
+    await sleep(CONN_DELAY_MS);
+  }
   const chunks = [];
   req.on('data', (c) => chunks.push(c));
   req.on('error', () => {});
@@ -363,8 +372,10 @@ const server = http.createServer((req, res) => {
         pathname = pathname.slice(2);
       }
       if (pathname === '/mock/last-models-headers') return sendJson(res, 200, lastModelsHeaders);
+      if (pathname === '/mock/connections') return sendJson(res, 200, { connections });
       if (req.method === 'GET' && pathname === '/v1/models') {
         lastModelsHeaders = pickHeaders(req);
+        if (MODELS_DELAY_MS) await sleep(MODELS_DELAY_MS);
         return sendJson(res, 200, {
           object: 'list',
           data: MODELS[provider].map((id) => ({ id })),
@@ -384,6 +395,11 @@ const server = http.createServer((req, res) => {
     }
   });
 });
+
+// MOCK_CONN_DELAY_MS simulates TCP+TLS setup cost: the first request on every *new*
+// connection waits that long (reused keep-alive connections answer immediately)
+let connections = 0;
+server.on('connection', () => { connections++; });
 
 server.listen(PORT, () => {
   console.log(`mock-upstream listening on ${PORT}`);

@@ -3,6 +3,10 @@ import { registerAdminRoutes } from './routes/admin.js';
 import { registerProxyRoutes } from './lib/proxy.js';
 import { stmt, db } from './lib/db.js';
 import { pools } from './lib/pool.js';
+import { refreshModelsIfStale, upstreamAgent } from './lib/proxy.js';
+import { credentialFor } from './lib/oauth.js';
+import { flush as flushWrites } from './lib/writer.js';
+import { fetch } from 'undici';
 
 const PORT = Number(process.env.PORT || 3600);
 const LOG_LEVEL = process.env.LOG_LEVEL || 'info';
@@ -39,6 +43,42 @@ setInterval(() => {
   } catch { /* best effort */ }
 }, 60 * 60 * 1000).unref();
 
+// model lists: refresh stale caches in the background so routing never waits on /models
+setInterval(() => {
+  for (const p of pools.all()) refreshModelsIfStale(p);
+}, 60 * 1000).unref();
+
+// OAuth: renew access tokens a few minutes before they expire, off the request path
+setInterval(async () => {
+  for (const p of pools.all()) {
+    if (!p.cfg.enabled) continue;
+    for (const k of p.oauthDue(5 * 60 * 1000)) {
+      try { await credentialFor(k, { force: true }); } catch (e) { app.log.warn(`oauth refresh key ${k.id}: ${e.message}`); }
+    }
+  }
+}, 30 * 1000).unref();
+
+// warm upstream connections: a cheap OPTIONS per provider origin keeps a connection open
+// (not HEAD: undici never reuses a socket after a HEAD response)
+const WARMUP_INTERVAL_MS = process.env.WARMUP_INTERVAL_MS != null && process.env.WARMUP_INTERVAL_MS !== ''
+  ? Number(process.env.WARMUP_INTERVAL_MS) || 0 : 20_000;
+if (WARMUP_INTERVAL_MS > 0) {
+  setInterval(() => {
+    const origins = new Set();
+    for (const p of pools.all()) {
+      if (!p.cfg.enabled || !p.anyUsable()) continue;
+      try { origins.add(new URL(p.cfg.base_url).origin); } catch { /* bad url */ }
+    }
+    for (const o of origins) {
+      fetch(`${o}/`, { method: 'OPTIONS', dispatcher: upstreamAgent, signal: AbortSignal.timeout(5000) })
+        .then((r) => r.arrayBuffer()) // drain so the socket goes back to the pool
+        .catch(() => {});
+    }
+  }, Math.max(1000, WARMUP_INTERVAL_MS)).unref();
+}
+
+app.server.on('connection', (s) => s.setNoDelay(true));
+
 try {
   await app.listen({ port: PORT, host: '0.0.0.0' });
   app.log.info(`multipool listening on :${PORT} (dashboard: /admin, api: /v1 & /p/{slug}/v1)`);
@@ -53,6 +93,7 @@ for (const sig of ['SIGTERM', 'SIGINT']) {
     const timeout = setTimeout(() => process.exit(0), 8000).unref();
     try {
       await app.close();
+      flushWrites();
       db.close();
     } catch { /* best effort */ }
     clearTimeout(timeout);

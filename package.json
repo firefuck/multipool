@@ -3,7 +3,9 @@
   "version": "2.3.0",
   "description": "Multi-pool API key gateway: many OpenAI-compatible providers, each with its own key pool, one dashboard + REST API",
   "type": "module",
-  "engines": { "node": ">=20" },
+  "engines": {
+    "node": ">=20"
+  },
   "main": "server.js",
   "scripts": {
     "start": "node server.js",
@@ -11,8 +13,9 @@
     "test": "node test/e2e.mjs"
   },
   "dependencies": {
+    "better-sqlite3": "^12.2.0",
     "fastify": "^5.2.1",
-    "better-sqlite3": "^12.2.0"
+    "undici": "^7.30.2"
   },
   "license": "MIT"
 }
