@@ -74,6 +74,49 @@ Tab **Pemakaian** di dashboard (dan `GET /admin/api/usage?range=today|24h|7d|30d
 - **Per model** (dipisah per provider, mis. `groq/llama-4` vs `openrouter/llama-4`) dan **per gateway key** (key mana memakai provider apa).
 - Ekspor CSV. Log request disimpan `LOG_RETENTION_DAYS` hari (default 30).
 
+## 🗂️ Dashboard (v2.3)
+
+Tab di atas: **Dashboard** · **Provider** · **Usage** · **Terminal** · **OAuth** · **Setting**.
+
+- **Provider** — daftar provider di sidebar kiri (di HP jadi dropdown), detail di kanan dengan sub-tab *Ringkasan · Key & Akun · Model · Pengaturan*. Form tambah provider / tambah key / OAuth dibuka di **drawer** samping, jadi daftar tidak hilang dari layar.
+- **Usage** — pemakaian per provider, plus **rasio cache**: tren cache hit per provider, pembagian token *dibaca dari cache / ditulis ke cache / tanpa cache*, cache hit per model & per gateway key, dan **saran** otomatis dari pengaturan tiap provider.
+- **Terminal** — log request live di browser (SSE) + perintah siap-salin untuk TUI.
+- **OAuth** — OAuth client & akun yang terhubung (lihat di bawah).
+- **Setting** — sub-tab *Umum · Gateway Key · API & Token*.
+
+## ⚡ Optimasi Cache Hit (v2.3)
+
+| Fitur | Berlaku untuk | Default | Efek |
+|---|---|---|---|
+| **Auto prompt caching** | pool `anthropic` | nyala | Menaruh `cache_control` di tools, system, turn terakhir & user sebelumnya (maks 4). Tanpa ini Anthropic **tidak meng-cache** request yang datang lewat format OpenAI. |
+| **Sticky wait** | mode Cache-Affinity | 2 detik | Kalau key yang dipin sedang penuh (bukan error), tunggu sebentar daripada pindah akun — cache per akun tidak hilang. |
+| **`prompt_cache_key`** | pool `openai` | mati | Kirim kunci stabil per percakapan supaya provider mengarahkan ke mesin cache yang sama. Nyalakan hanya kalau provider mendukung. |
+| **Cache write** | semua | — | Token yang *ditulis* ke cache (Anthropic `cache_creation_input_tokens`) dicatat terpisah dari yang *dibaca*. |
+
+Diatur per provider di *Provider → Pengaturan → Optimasi cache*, atau `PATCH /admin/api/pools/:id {auto_cache, cache_key, sticky_wait_ms}`.
+
+## 🖥️ Terminal & TUI (v2.3)
+
+```bash
+# buat token admin (Setting → API & Token, atau tombol "Buat token TUI" di tab Terminal)
+ZRP_URL=https://pool.example.com ZRP_TOKEN=zra_... node tools/tui.mjs
+docker compose exec -e ZRP_URL=http://127.0.0.1:3600 -e ZRP_TOKEN=zra_... zro-pool node tools/tui.mjs
+node tools/tui.mjs --plain --errors | tee error.log      # mode baris, untuk grep / file
+curl -N https://pool.example.com/admin/api/logs/stream -H "Authorization: Bearer zra_..."
+```
+
+TUI (tanpa dependency) menampilkan tabel provider (key aktif/cooldown/dead, inflight/antre, request & error 24 jam, cache, token) dan log live. Tombol: `q` keluar · `p` ganti provider · `e` error saja · `spasi` jeda · `c` bersihkan · `↑↓ PgUp PgDn` gulir · `r` sambung ulang.
+
+## 🔐 OAuth Upstream (v2.3)
+
+Untuk API yang **resmi** menerima token OAuth2 — mis. **Google Vertex AI / Gemini API** (akun Google) dan **Azure OpenAI** (Microsoft Entra ID). Di tab **OAuth**: buat client (preset Google / Microsoft Entra / Custom), lalu **Hubungkan akun** ke sebuah provider:
+
+- **Login browser (authorization code + PKCE)** — jendela login provider terbuka, akun otomatis masuk. Daftarkan *Redirect URI* yang tampil di dashboard (`https://domain-anda/admin/oauth/callback`; set `PUBLIC_URL` kalau di belakang proxy).
+- **Client credentials** — akun aplikasi / service principal, tanpa browser.
+- **Refresh token** — tempel manual.
+
+Gateway menyimpan refresh token, membuat access token sebelum kedaluwarsa, dan sekali lagi bila upstream membalas 401. Akun OAuth ikut rotasi, failover, affinity, dan statistik seperti API key biasa. Tidak ada preset yang meminjam client ID aplikasi lain untuk memakai kuota langganan konsumen.
+
 ## ✨ Fitur
 
 - 🔄 **Rotasi & failover otomatis** — key kena 429/409/402/5xx langsung di-cooldown dan request dicoba ke key berikutnya; 401/403 menandai key `dead` (revive manual dari dashboard).
@@ -196,6 +239,7 @@ docker compose up -d --build
 | `TRUST_PROXY` | (kosong) | Set `1` kalau di belakang reverse proxy |
 | `LOG_LEVEL` | `info` | Log level pino |
 | `LOG_RETENTION_DAYS` | `30` | Lama `request_log` disimpan (dipakai grafik pemakaian) |
+| `PUBLIC_URL` | (otomatis) | URL publik dashboard untuk redirect URI OAuth, mis. `https://pool.example.com` |
 
 Lihat [`.env.example`](.env.example) untuk contoh + komentar lengkap.
 
@@ -217,11 +261,12 @@ Definisi **eligible**: enabled, status tidak `dead`, tidak sedang cooldown, dan 
 npm test
 ```
 
-Suite e2e ini **spawn mock upstream sendiri** (`test/mock-upstream.js`, pure `node:http`) plus instance server sungguhan — **tanpa key asli, tanpa internet**. Skenario mencakup: login, bulk add, distribusi request, 429/401 handling (cooldown & dead), streaming SSE + pencatatan usage, antrean saat concurrency penuh, ganti mode routing, ganti password, `/healthz`, plus multi-pool: pool kedua, key khusus pool (403 ke pool lain), auto-routing master key (prefix/pola/daftar model/default), `/v1/models` gabungan, token admin `zra_`, stats per pool, nonaktif & hapus pool, plus non-OpenAI: terjemahan Anthropic & Gemini (non-stream, streaming, tool calling bolak-balik, usage/cache, error), passthrough native (`/messages`, `generateContent`), key Gemini mati via 400, dan pool generic dengan auth query param + failover 402. Exit code `0` = semua pass.
+Suite e2e ini **spawn mock upstream sendiri** (`test/mock-upstream.js`, pure `node:http`) plus instance server sungguhan — **tanpa key asli, tanpa internet**. Skenario mencakup: login, bulk add, distribusi request, 429/401 handling (cooldown & dead), streaming SSE + pencatatan usage, antrean saat concurrency penuh, ganti mode routing, ganti password, `/healthz`, plus multi-pool: pool kedua, key khusus pool (403 ke pool lain), auto-routing master key (prefix/pola/daftar model/default), `/v1/models` gabungan, token admin `zra_`, stats per pool, nonaktif & hapus pool, plus non-OpenAI: terjemahan Anthropic & Gemini (non-stream, streaming, tool calling bolak-balik, usage/cache, error), passthrough native (`/messages`, `generateContent`), key Gemini mati via 400, dan pool generic dengan auth query param + failover 402; v2.3: breakpoint `cache_control` otomatis + cache write, `prompt_cache_key`, sticky wait affinity, log terbaru & stream SSE, OAuth client credentials / refresh token (401 → refresh & ulang) / authorization code + PKCE. Exit code `0` = semua pass.
 
 ## 🔐 Keamanan & Catatan
 
 - **Ganti password default segera.** `admin`/`admin` hanya untuk setup pertama. Login dibatasi 5 percobaan gagal per IP (kunci 60 detik).
+- **Database berisi rahasia**: API key upstream, client secret & refresh token OAuth disimpan apa adanya di SQLite — batasi akses file `DB_PATH` dan backup-nya.
 - **Gateway key adalah rahasia** — perlakukan seperti password. Revoked/disable kapan saja dari dashboard.
 - **Selalu pakai HTTPS di produksi** (contoh Caddy disertakan, sertifikat otomatis). Jangan expose `3600` polos ke internet kalau bisa; set `TRUST_PROXY=1` di belakang proxy.
 - **Backup = salin file SQLite** di `DB_PATH` (default `./data/zro-pool.db`; volume `zro_data` di Docker). Request log di-prune otomatis setelah `LOG_RETENTION_DAYS` hari (default 30).

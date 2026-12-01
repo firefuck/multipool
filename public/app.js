@@ -54,7 +54,7 @@ const ROUTING_DESC = {
 
 const API_REF = [
   ['GET', '/admin/api/pools', 'Daftar pool + statistik 24 jam & live'],
-  ['POST', '/admin/api/pools', 'Buat pool {slug, name, base_url, api_format: openai|anthropic|gemini|generic, auth_style: bearer|header|query, auth_name, routing_mode, queue_timeout_ms, failback, model_patterns}'],
+  ['POST', '/admin/api/pools', 'Buat pool {slug, name, base_url, api_format: openai|anthropic|gemini|generic, auth_style: bearer|header|query, auth_name, routing_mode, queue_timeout_ms, failback, model_patterns, auto_cache, cache_key, sticky_wait_ms}'],
   ['GET', '/admin/api/pools/:id', 'Detail satu pool'],
   ['PATCH', '/admin/api/pools/:id', 'Ubah pool (field sama seperti POST, + enabled)'],
   ['DELETE', '/admin/api/pools/:id', 'Hapus pool beserta key-nya'],
@@ -71,6 +71,15 @@ const API_REF = [
   ['PATCH', '/admin/api/gateway-keys/:id', 'Ubah {name, enabled, pool_id}'],
   ['DELETE', '/admin/api/gateway-keys/:id', 'Hapus gateway key'],
   ['GET', '/admin/api/stats?pool_id=', 'Statistik gabungan (atau satu pool)'],
+  ['GET', '/admin/api/usage?range=today|24h|7d|30d', 'Pemakaian per provider/model/gateway key + cache'],
+  ['GET', '/admin/api/logs?limit=&pool_id=&errors=1', 'Log request terbaru'],
+  ['GET', '/admin/api/logs/stream', 'Log live (Server-Sent Events)'],
+  ['GET / POST', '/admin/api/oauth/clients', 'Daftar / buat OAuth client'],
+  ['PATCH / DELETE', '/admin/api/oauth/clients/:id', 'Ubah / hapus OAuth client'],
+  ['POST', '/admin/api/oauth/clients/:id/connect', 'Hubungkan akun (client credentials / refresh token) {pool_id}'],
+  ['POST', '/admin/api/oauth/clients/:id/authorize', 'Mulai login browser (PKCE) → {url}'],
+  ['GET', '/admin/api/oauth/accounts', 'Semua akun OAuth di semua provider'],
+  ['POST', '/admin/api/keys/:id/oauth/refresh', 'Paksa refresh access token'],
   ['GET / PATCH', '/admin/api/settings', 'Pengaturan global {default_pool_id}'],
   ['GET / POST', '/admin/api/tokens', 'Daftar / buat token admin'],
   ['DELETE', '/admin/api/tokens/:id', 'Cabut token admin'],
@@ -244,9 +253,14 @@ function showApp() {
 }
 
 function setSection(name, fetch = true) {
+  if (state.section === 'terminal' && name !== 'terminal') termStop();
   state.section = name;
-  $$('.nav-btn').forEach((b) => b.classList.toggle('active', b.dataset.section === name));
+  $$('.nav-btn').forEach((b) => b.classList.toggle('active', (b.dataset.group || b.dataset.section).split(' ').includes(name)));
+  const inSettings = ['settings', 'gateway', 'api'].includes(name);
+  $('#settings-subnav').hidden = !inSettings;
+  $$('#settings-subnav .seg-btn').forEach((b) => b.classList.toggle('active', b.dataset.section === name));
   $$('.section').forEach((s) => { s.hidden = s.dataset.name !== name; });
+  if (name === 'terminal' && state.user) termStart();
   if (!state.user || !fetch) return;
   if (name === 'ringkasan') refreshOverview();
   else if (name === 'usage') { renderUsage(); loadUsage(); }
@@ -254,6 +268,7 @@ function setSection(name, fetch = true) {
   else if (name === 'gateway') loadGateway();
   else if (name === 'api') { loadGateway(); loadTokens(); }
   else if (name === 'settings') loadSettings();
+  else if (name === 'oauth') loadOAuth();
 }
 
 /* ================= status helpers ================= */
@@ -450,6 +465,7 @@ function bucketLabel(ts, bucketMs, long = false) {
 
 async function loadUsage() {
   try {
+    if (!state.pools.length) await loadPools(); // pool settings feed the cache tips
     const u = await api(`/usage?range=${state.usageRange}&tz=${new Date().getTimezoneOffset()}`);
     state.usage = u;
     renderUsage();
@@ -471,13 +487,16 @@ function renderUsage() {
   $('#u-tok').textContent = fmtCompact(t.total_tokens);
   $('#u-tok-sub').textContent = `${fmtCompact(t.input_tokens)} in · ${fmtCompact(t.output_tokens)} out`;
   $('#u-cache').textContent = fmtPct(t.cache_hit_rate);
-  $('#u-cache-sub').textContent = `${fmtCompact(t.cached_tokens)} token dari cache`;
+  $('#u-cache-sub').textContent = `${fmtCompact(t.cached_tokens)} dari cache · ${fmtCompact(t.cache_write_tokens)} ditulis`;
+  $('#u-cache-meter').style.width = `${Math.min(100, (t.cache_hit_rate || 0) * 100).toFixed(1)}%`;
   $('#u-err').textContent = fmtPct(t.error_rate);
   $('#u-err-sub').textContent = `${fmtInt(t.errors)} request gagal`;
   $('#u-lat').textContent = t.requests ? fmtMs(t.avg_latency_ms) : '–';
 
   const colors = providerColors(u.providers);
   renderUsageChart(u, colors);
+  renderCacheChart(u, colors);
+  renderCacheSummary(u, colors);
   renderUsageProviders(u, colors);
   renderUsageModels(u, colors);
   renderUsageGateways(u, colors);
@@ -677,6 +696,197 @@ function renderUsageChart(u, colors) {
   renderChartTable(u, series);
 }
 
+/** Line chart: cache hit rate (%) per provider per bucket. Gaps where a provider had no input. */
+function renderCacheChart(u, colors) {
+  const wrap = $('#uc-chart');
+  const series = u.providers
+    .filter((p) => p.input_tokens > 0)
+    .sort((a, b) => a.pool_id - b.pool_id)
+    .map((p) => ({
+      name: p.name, color: colors.get(p.pool_id),
+      values: p.series.input.map((inp, i) => (inp > 0 ? p.series.cached[i] / inp : null)),
+    }));
+  const legend = $('#uc-legend');
+  legend.textContent = '';
+  if (series.length >= 2) {
+    for (const sr of series) {
+      const it = document.createElement('span');
+      it.className = 'legend-item';
+      const sw = document.createElement('span');
+      sw.className = 'swatch';
+      sw.style.background = sr.color;
+      sw.style.height = '3px';
+      it.append(sw, document.createTextNode(sr.name));
+      legend.append(it);
+    }
+  }
+  wrap.textContent = '';
+  if (!series.length) {
+    const e = document.createElement('div');
+    e.className = 'empty-msg';
+    e.textContent = 'Belum ada token input di rentang ini.';
+    wrap.append(e);
+    return;
+  }
+  const n = u.buckets.length;
+  const W = Math.max(280, wrap.clientWidth || 700);
+  const H = 260;
+  const padL = 44, padR = 12, padT = 10, padB = 26;
+  const iw = W - padL - padR;
+  const ih = H - padT - padB;
+  const step = iw / n;
+  const x = (i) => padL + step * i + step / 2;
+  const y = (v) => padT + ih - v * ih;
+  const NS = 'http://www.w3.org/2000/svg';
+  const el = (tag, attrs) => {
+    const node = document.createElementNS(NS, tag);
+    for (const [k, v] of Object.entries(attrs)) node.setAttribute(k, v);
+    return node;
+  };
+  const svg = el('svg', { viewBox: `0 0 ${W} ${H}`, role: 'img', 'aria-label': `Cache hit rate per provider, ${n} periode` });
+  const grid = el('g', { class: 'grid axis' });
+  for (const v of [0, 0.25, 0.5, 0.75, 1]) {
+    grid.append(el('line', { x1: padL, x2: W - padR, y1: y(v), y2: y(v) }));
+    const t = el('text', { x: padL - 8, y: y(v) + 4, 'text-anchor': 'end' });
+    t.textContent = `${Math.round(v * 100)}%`;
+    grid.append(t);
+  }
+  svg.append(grid);
+  const every = Math.max(1, Math.ceil(n / Math.max(2, Math.floor(iw / 64))));
+  const xAxis = el('g', { class: 'axis' });
+  for (let i = 0; i < n; i += every) {
+    const t = el('text', { x: x(i), y: H - 8, 'text-anchor': 'middle' });
+    t.textContent = bucketLabel(u.buckets[i], u.bucket_ms);
+    xAxis.append(t);
+  }
+  svg.append(xAxis);
+  for (const sr of series) {
+    let d = '';
+    let pen = false;
+    sr.values.forEach((v, i) => {
+      if (v == null) { pen = false; return; }
+      d += `${pen ? 'L' : 'M'}${x(i).toFixed(1)},${y(v).toFixed(1)}`;
+      pen = true;
+    });
+    if (d) svg.append(el('path', { d, class: 'line', stroke: sr.color }));
+    // lone points (no neighbours) still need a mark
+    sr.values.forEach((v, i) => {
+      if (v != null && sr.values[i - 1] == null && sr.values[i + 1] == null) {
+        svg.append(el('circle', { cx: x(i), cy: y(v), r: 4, fill: sr.color, class: 'dot' }));
+      }
+    });
+  }
+  const cross = el('line', { class: 'crosshair', y1: padT, y2: padT + ih, x1: padL, x2: padL, visibility: 'hidden' });
+  svg.append(cross);
+  const dots = el('g', {});
+  svg.append(dots);
+  const overlay = el('rect', { class: 'overlay', x: padL, y: padT, width: iw, height: ih, tabindex: '0' });
+  overlay.setAttribute('aria-label', 'Geser untuk lihat cache hit rate per periode');
+  svg.append(overlay);
+  const tip = $('#u-tip');
+  let focusIdx = n - 1;
+  const show = (i, cx, cy) => {
+    focusIdx = i;
+    cross.setAttribute('x1', x(i));
+    cross.setAttribute('x2', x(i));
+    cross.setAttribute('visibility', 'visible');
+    dots.textContent = '';
+    tip.textContent = '';
+    const head = document.createElement('div');
+    head.className = 't-head';
+    head.textContent = bucketLabel(u.buckets[i], u.bucket_ms, true);
+    tip.append(head);
+    const rows = series.map((sr) => [sr, sr.values[i]]).sort((a, b) => (b[1] ?? -1) - (a[1] ?? -1));
+    for (const [sr, v] of rows) {
+      if (v != null) dots.append(el('circle', { cx: x(i), cy: y(v), r: 4, fill: sr.color, class: 'dot' }));
+      const r = document.createElement('div');
+      r.className = 't-row';
+      const k = document.createElement('span');
+      k.className = 't-key';
+      k.style.background = sr.color;
+      const val = document.createElement('span');
+      val.className = 't-val';
+      val.textContent = v == null ? '–' : fmtPct(v);
+      const nm = document.createElement('span');
+      nm.className = 't-name';
+      nm.textContent = sr.name;
+      r.append(k, val, nm);
+      tip.append(r);
+    }
+    tip.hidden = false;
+    const tw = tip.offsetWidth;
+    const th = tip.offsetHeight;
+    let left = cx + 14;
+    if (left + tw > window.innerWidth - 8) left = cx - tw - 14;
+    tip.style.left = `${Math.max(8, left)}px`;
+    tip.style.top = `${Math.min(window.innerHeight - th - 8, Math.max(8, cy - th / 2))}px`;
+  };
+  const hide = () => {
+    tip.hidden = true;
+    cross.setAttribute('visibility', 'hidden');
+    dots.textContent = '';
+  };
+  const idxAt = (clientX) => {
+    const r = svg.getBoundingClientRect();
+    const px = ((clientX - r.left) / r.width) * W;
+    return Math.max(0, Math.min(n - 1, Math.floor((px - padL) / step)));
+  };
+  overlay.addEventListener('pointermove', (ev) => show(idxAt(ev.clientX), ev.clientX, ev.clientY));
+  overlay.addEventListener('pointerleave', hide);
+  overlay.addEventListener('blur', hide);
+  overlay.addEventListener('keydown', (ev) => {
+    if (ev.key !== 'ArrowLeft' && ev.key !== 'ArrowRight') return;
+    ev.preventDefault();
+    focusIdx = Math.max(0, Math.min(n - 1, focusIdx + (ev.key === 'ArrowRight' ? 1 : -1)));
+    const r = svg.getBoundingClientRect();
+    show(focusIdx, r.left + (x(focusIdx) / W) * r.width, r.top + r.height / 2);
+  });
+  wrap.append(svg);
+}
+
+/** Per-provider cache split (read / write / uncached) + concrete tips from each pool's settings. */
+function renderCacheSummary(u, colors) {
+  const rows = u.providers.filter((p) => p.input_tokens > 0).sort((a, b) => b.input_tokens - a.input_tokens);
+  const box = $('#uc-summary');
+  box.innerHTML = rows.length ? rows.map((p) => {
+    const inp = p.input_tokens || 1;
+    const read = (p.cached_tokens / inp) * 100;
+    const write = (p.cache_write_tokens / inp) * 100;
+    return `<div class="cache-row" title="${esc(`${p.name}: ${fmtInt(p.cached_tokens)} token dari cache, ${fmtInt(p.cache_write_tokens)} ditulis ke cache, ${fmtInt(p.uncached_input_tokens)} tanpa cache`)}">
+      <div class="prov-cell"><span class="swatch" style="background:${colors.get(p.pool_id)}"></span><b>${esc(p.name)}</b></div>
+      <span class="val">${fmtPct(p.cache_hit_rate)}</span>
+      <div class="bar"><span style="width:${read.toFixed(2)}%;background:var(--series-1)"></span><span style="width:${write.toFixed(2)}%;background:var(--series-2)"></span></div>
+    </div>`;
+  }).join('') + `<div class="cache-key"><span><i style="background:var(--series-1)"></i>dibaca dari cache</span>
+      <span><i style="background:var(--series-2)"></i>ditulis ke cache</span><span><i style="background:var(--panel-2);border:1px solid var(--border)"></i>tanpa cache</span></div>`
+    : '<div class="empty">Belum ada token input.</div>';
+
+  const tips = [];
+  for (const up of u.providers.filter((x) => x.requests > 0 && !x.deleted)) {
+    const pool = poolById(up.pool_id);
+    if (!pool || pool.api_format === 'generic') continue;
+    const name = esc(pool.name);
+    const open = `<button class="btn tiny" type="button" data-action="open-pool-settings" data-id="${pool.id}">Atur</button>`;
+    if (pool.routing_mode !== 'affinity' && pool.live.total_keys > 1) {
+      tips.push(`<b>${name}</b> pakai mode <span class="mono">${esc(pool.routing_mode)}</span>: ganti ke Cache-Affinity supaya satu percakapan menempel di satu akun (cache per akun). ${open}`);
+    }
+    if (pool.api_format === 'anthropic' && !pool.auto_cache) {
+      tips.push(`<b>${name}</b>: Auto prompt caching mati — Anthropic tidak meng-cache tanpa <span class="mono">cache_control</span>. ${open}`);
+    }
+    if (pool.api_format === 'openai' && !pool.cache_key && up.input_tokens > 20000 && up.cache_hit_rate < 0.1) {
+      tips.push(`<b>${name}</b>: cache hit ${fmtPct(up.cache_hit_rate)}. Coba aktifkan <span class="mono">prompt_cache_key</span> (kalau provider mendukung). ${open}`);
+    }
+    if (pool.routing_mode === 'affinity' && !pool.sticky_wait_ms && pool.live.total_keys > 1) {
+      tips.push(`<b>${name}</b>: tunggu key affinity 0 detik — request pindah akun (cache hilang) setiap key penuh. Naikkan ke ±2 detik. ${open}`);
+    }
+    if (pool.api_format === 'gemini' && up.cache_hit_rate < 0.05 && up.input_tokens > 20000) {
+      tips.push(`<b>${name}</b>: Gemini hanya meng-cache otomatis prompt panjang dengan awalan identik — taruh system prompt & dokumen tetap di awal pesan.`);
+    }
+  }
+  $('#uc-tips').innerHTML = tips.length ? tips.map((t) => `<li>${t}</li>`).join('')
+    : '<li class="ok">Pengaturan cache semua provider sudah sesuai saran.</li>';
+}
+
 function renderChartTable(u, series) {
   const box = $('#u-chart-table');
   const table = document.createElement('table');
@@ -735,10 +945,11 @@ function renderUsageProviders(u, colors) {
       <td class="num">${fmtCompact(p.input_tokens)}</td>
       <td class="num">${fmtCompact(p.output_tokens)}</td>
       <td class="num">${p.input_tokens ? fmtPct(p.cache_hit_rate) : '–'}</td>
+      <td class="num">${p.cache_write_tokens ? fmtCompact(p.cache_write_tokens) : '–'}</td>
       <td class="num ${p.errors ? 'bad' : ''}">${p.requests ? `${fmtPct(p.error_rate)} <span class="muted small">(${fmtInt(p.errors)})</span>` : '–'}</td>
       <td class="num">${p.requests ? fmtMs(p.avg_latency_ms) : '–'}</td>
     </tr>`;
-  }).join('') : '<tr><td colspan="8" class="empty">Belum ada pool.</td></tr>';
+  }).join('') : '<tr><td colspan="9" class="empty">Belum ada provider.</td></tr>';
 }
 
 function renderUsageModels(u, colors) {
@@ -755,8 +966,9 @@ function renderUsageModels(u, colors) {
         <span class="mono" title="${esc(`${m.slug}/${m.model}`)}"><span class="muted">${esc(m.slug)}/</span>${esc(m.model || '(tanpa model)')}</span></div></td>
       <td class="num">${fmtInt(m.requests)}</td>
       <td class="num">${fmtCompact(m.total_tokens)}</td>
+      <td class="num">${m.input_tokens ? fmtPct(m.cache_hit_rate) : '–'}</td>
       <td class="num ${m.errors ? 'bad' : ''}">${m.errors ? fmtInt(m.errors) : '–'}</td>
-    </tr>`).join('') : '<tr><td colspan="4" class="empty">Belum ada data.</td></tr>';
+    </tr>`).join('') : '<tr><td colspan="5" class="empty">Belum ada data.</td></tr>';
 }
 
 function renderUsageGateways(u, colors) {
@@ -768,9 +980,10 @@ function renderUsageGateways(u, colors) {
     return `<tr>
       <td><b>${esc(g.name)}</b> ${scope}</td>
       <td class="num">${fmtInt(g.requests)}</td>
+      <td class="num">${g.input_tokens ? fmtPct(g.cache_hit_rate) : '–'}</td>
       <td><div class="mix">${mix}</div><div class="mix-labels">${labels}</div></td>
     </tr>`;
-  }).join('') : '<tr><td colspan="3" class="empty">Belum ada data.</td></tr>';
+  }).join('') : '<tr><td colspan="4" class="empty">Belum ada data.</td></tr>';
 }
 
 function usageCsv() {
@@ -805,13 +1018,18 @@ async function loadPools() {
 
 function renderPoolTabs() {
   const sel = state.selectedPoolId;
+  $('#pool-count-side').textContent = String(state.pools.length);
   $('#pool-tabs').innerHTML = state.pools.map((p) => `
     <button type="button" role="tab" class="pool-tab ${sel === p.id ? 'active' : ''} ${p.enabled ? '' : 'off'}"
       aria-selected="${sel === p.id}" data-action="open-pool" data-id="${p.id}">
       <span class="dot ${!p.enabled ? 'gray' : p.live.active_keys ? 'green' : p.live.total_keys ? 'orange' : 'red'}"></span>
-      ${esc(p.name)}<span class="muted small">${fmtInt(p.live.total_keys)}</span>
-    </button>`).join('')
-    + `<button type="button" role="tab" class="pool-tab new ${sel === 'new' ? 'active' : ''}" data-action="pool-new">+ Pool Baru</button>`;
+      <span class="pt-name">${esc(p.name)}</span>
+      ${p.api_format && p.api_format !== 'openai' ? `<span class="pt-fmt">${esc(p.api_format)}</span>` : ''}
+      <span class="muted small">${fmtInt(p.live.total_keys)}</span>
+    </button>`).join('') || '<div class="empty small">Belum ada provider.</div>';
+  const m = $('#pool-select-mobile');
+  m.innerHTML = state.pools.map((p) => `<option value="${p.id}">${esc(p.name)} · ${fmtInt(p.live.total_keys)} key${p.enabled ? '' : ' (nonaktif)'}</option>`).join('');
+  if (typeof sel === 'number') m.value = String(sel);
 }
 
 function fillPoolSelects() {
@@ -823,35 +1041,48 @@ function fillPoolSelects() {
   };
   keep($('#gw-scope'), `<option value="">Semua pool (master)</option>${opts}`, '');
   keep($('#set-default-pool'), `<option value="">— tidak ada —</option>${opts}`, String(state.settings?.default_pool_id ?? ''));
+  keep($('#term-pool'), `<option value="">Semua provider</option>${state.pools.map((p) => `<option value="${p.slug}">${esc(p.name)}</option>`).join('')}`, '');
   keep($('#ep-pool-select'),
     `<option value="auto">/v1 — auto-routing / sesuai key</option>${state.pools.map((p) => `<option value="${p.id}">/p/${esc(p.slug)}/v1 — ${esc(p.name)}</option>`).join('')}`,
     'auto');
 }
 
 function renderPoolSection(fetchDetail = false) {
-  if (state.selectedPoolId == null || (typeof state.selectedPoolId === 'number' && !poolById(state.selectedPoolId))) {
+  if (state.selectedPoolId == null || !poolById(state.selectedPoolId)) {
     const saved = Number(store.get('zrp_pool'));
-    state.selectedPoolId = poolById(saved) ? saved : state.pools[0]?.id ?? 'new';
+    state.selectedPoolId = poolById(saved) ? saved : state.pools[0]?.id ?? null;
   }
   renderPoolTabs();
-  const isNew = state.selectedPoolId === 'new';
-  $('#pool-new').hidden = !isNew;
-  $('#pool-detail').hidden = isNew;
-  if (isNew) return;
+  const p = currentPool();
+  $('#pool-empty').hidden = !!state.pools.length;
+  $('#pool-detail').hidden = !p;
+  if (!p) return;
   renderPoolHeader();
   fillPoolForm();
+  showPdSub(state.pdSub);
   if (fetchDetail) loadPoolDetail();
 }
 
+state.pdSub = store.get('zrp_pd_sub') || 'ringkasan';
+function showPdSub(sub) {
+  state.pdSub = sub;
+  $$('#pd-subnav .seg-btn').forEach((b) => b.classList.toggle('active', b.dataset.sub === sub));
+  $$('.pd-pane').forEach((el) => { el.hidden = el.dataset.sub !== sub; });
+  if (sub === 'ringkasan' && state.poolStats) drawChart($('#pd-chart'), state.poolStats.hourly ?? []);
+}
+
 function selectPool(id) {
-  state.selectedPoolId = id === 'new' ? 'new' : Number(id);
-  if (id !== 'new') store.set('zrp_pool', String(id));
+  if (id === 'new') {
+    openDrawer('pool-new');
+    return;
+  }
+  state.selectedPoolId = Number(id);
+  store.set('zrp_pool', String(id));
   state.keys = [];
   state.poolStats = null;
   $('#keys-tbody').innerHTML = '<tr><td colspan="8" class="empty">Memuat…</td></tr>';
   if (state.section !== 'pools') setSection('pools', false);
   renderPoolSection(true);
-  if (id === 'new') initNewPoolForm();
 }
 
 function renderPoolHeader() {
@@ -898,6 +1129,17 @@ function fillPoolForm() {
   $('#routing-desc').textContent = ROUTING_DESC[p.routing_mode] ?? '';
   $('#pf-failback').checked = !!p.failback;
   $('#pf-patterns').value = p.model_patterns;
+  $('#pf-auto-cache').checked = !!p.auto_cache;
+  $('#pf-cache-key').checked = !!p.cache_key;
+  $('#pf-sticky').value = String((p.sticky_wait_ms ?? 2000) / 1000);
+  syncCacheRows();
+}
+
+/** Only show the cache switches that apply to the selected API format. */
+function syncCacheRows() {
+  const fmt = $('#pf-format').value;
+  $('#pf-auto-cache-row').hidden = fmt !== 'anthropic';
+  $('#pf-cache-key-row').hidden = fmt !== 'openai';
 }
 
 async function loadPoolDetail() {
@@ -948,8 +1190,9 @@ function statusBadge(k) {
 function renderKeys() {
   const tbody = $('#keys-tbody');
   $('#keys-count').textContent = `${state.keys.length} key`;
+  $('#pd-keys-count').textContent = state.keys.length ? `(${state.keys.length})` : '';
   if (!state.keys.length) {
-    tbody.innerHTML = '<tr><td colspan="8" class="empty">Belum ada key upstream di pool ini. Tambahkan lewat form di bawah.</td></tr>';
+    tbody.innerHTML = '<tr><td colspan="8" class="empty">Belum ada key di provider ini. Klik <b>+ Tambah Key</b> atau <b>Hubungkan Akun OAuth</b>.</td></tr>';
     return;
   }
   tbody.innerHTML = state.keys.map((k) => {
@@ -959,7 +1202,8 @@ function renderKeys() {
     return `<tr data-id="${k.id}">
       <td><div class="key-cell">
         <span class="mono">${esc(k.key_masked)}</span>
-        ${k.label ? `<span class="label-chip" title="${esc(k.label)}">${esc(k.label)}</span>` : ''}
+        ${k.is_oauth ? `<span class="badge blue" title="Access token ${k.oauth_expires_at > Date.now() ? 'berlaku s/d ' + fmtTime(k.oauth_expires_at) : 'akan diperbarui saat dipakai'}">OAuth</span>`
+          : k.label ? `<span class="label-chip" title="${esc(k.label)}">${esc(k.label)}</span>` : ''}
       </div></td>
       <td>${statusBadge(k)}</td>
       <td class="conc-cell"><span class="inflight">${fmtInt(k.inflight)}</span> /
@@ -975,7 +1219,8 @@ function renderKeys() {
       <td class="small">${err}</td>
       <td class="actions">
         <button class="btn tiny" type="button" data-action="toggle-key" data-id="${k.id}" data-enabled="${k.enabled ? 1 : 0}">${k.enabled ? 'Jeda' : 'Lanjut'}</button>
-        <button class="btn tiny" type="button" data-action="reset-key" data-id="${k.id}">Reset</button>
+        ${k.is_oauth ? `<button class="btn tiny" type="button" data-action="oauth-refresh" data-id="${k.id}" title="Minta access token baru sekarang">Refresh</button>`
+          : `<button class="btn tiny" type="button" data-action="reset-key" data-id="${k.id}">Reset</button>`}
         <button class="btn tiny danger" type="button" data-action="del-key" data-id="${k.id}">Hapus</button>
       </td>
     </tr>`;
@@ -988,6 +1233,7 @@ async function keyAction(path, opts, msg) {
     toast(msg);
     await Promise.all([loadPoolDetail(), loadPools()]);
     renderPoolHeader();
+    if (state.section === 'oauth') loadOAuth();
   } catch (e) {
     handleErr(e);
   }
@@ -1013,7 +1259,6 @@ function initNewPoolForm() {
   }
   applyFormat('pn', $('#pn-format').value || 'openai', false);
   $('#pn-err').classList.add('hidden');
-  $('#pn-slug').focus();
 }
 
 function fillFormatSelects() {
@@ -1038,6 +1283,7 @@ function applyFormat(prefix, fmt, setAuth = true) {
     $(`#${prefix}-auth-name`).value = name;
   }
   syncAuthName(prefix);
+  if (prefix === 'pf') syncCacheRows();
 }
 
 const authBody = (prefix) => ({
@@ -1045,6 +1291,269 @@ const authBody = (prefix) => ({
   auth_style: $(`#${prefix}-auth`).value,
   auth_name: $(`#${prefix}-auth-name`).value.trim(),
 });
+
+/* ================= Drawer (form saja) ================= */
+
+let drawerReturn = null;
+function openDrawer(pane, opts = {}) {
+  const d = $('#drawer');
+  $$('.drawer-pane', d).forEach((el) => { el.hidden = el.dataset.pane !== pane; });
+  const pe = $(`.drawer-pane[data-pane="${pane}"]`, d);
+  $('#drawer-title').textContent = opts.title || pe.dataset.title || '';
+  drawerReturn = document.activeElement;
+  d.hidden = false;
+  document.body.classList.add('drawer-open');
+  if (pane === 'pool-new') initNewPoolForm();
+  if (pane === 'add-keys') {
+    const p = currentPool();
+    $('#ak-pool').textContent = p ? `${p.name} (/${p.slug})` : '—';
+  }
+  if (pane === 'oauth-client') initClientForm(opts.client || null);
+  if (pane === 'oauth-connect') initConnectForm(opts);
+  setTimeout(() => pe.querySelector('input:not([type=hidden]):not([hidden]), select, textarea')?.focus(), 40);
+}
+
+function closeDrawer() {
+  if ($('#drawer').hidden) return;
+  $('#drawer').hidden = true;
+  document.body.classList.remove('drawer-open');
+  drawerReturn?.focus?.();
+}
+
+/* ================= OAuth ================= */
+
+state.oauth = { clients: [], accounts: [], presets: null, redirect: '', loaded: false };
+const GRANT_LABEL = {
+  authorization_code: 'login browser (PKCE)',
+  client_credentials: 'client credentials',
+  refresh_token: 'refresh token manual',
+};
+
+async function loadOAuth() {
+  try {
+    const [c, a] = await Promise.all([api('/oauth/clients'), api('/oauth/accounts')]);
+    if (!state.oauth.presets) state.oauth.presets = (await api('/oauth/presets')).presets;
+    Object.assign(state.oauth, { clients: c.clients, redirect: c.redirect_uri, accounts: a.accounts, loaded: true });
+    if (!state.pools.length) await loadPools();
+    renderOAuth();
+  } catch (e) {
+    handleErr(e);
+  }
+}
+
+function renderOAuth() {
+  const o = state.oauth;
+  $('#oc-redirect').textContent = o.redirect;
+  $('#oc-count').textContent = String(o.clients.length);
+  $('#oc-list').innerHTML = o.clients.length ? o.clients.map((c) => `
+    <div class="gw-item">
+      <div class="gw-main">
+        <div class="gw-name">${esc(c.name)} <span class="badge gray">${esc(GRANT_LABEL[c.grant_type] || c.grant_type)}</span>
+          ${c.accounts ? `<span class="badge blue">${fmtInt(c.accounts)} akun</span>` : ''}</div>
+        <div class="oc-meta"><span>client_id <span class="mono">${esc(trunc(c.client_id, 40))}</span></span>
+          <span>secret ${c.client_secret_set ? `<span class="mono">${esc(c.client_secret_hint)}</span>` : '—'}</span>
+          <span class="mono">${esc(hostOf(c.token_url))}</span></div>
+      </div>
+      <div class="gw-actions">
+        <button class="btn tiny primary" type="button" data-action="oc-connect" data-id="${c.id}">Hubungkan akun</button>
+        <button class="btn tiny" type="button" data-action="oc-edit" data-id="${c.id}">Edit</button>
+        <button class="btn tiny danger" type="button" data-action="oc-del" data-id="${c.id}">Hapus</button>
+      </div>
+    </div>`).join('')
+    : '<div class="empty">Belum ada OAuth client. Klik <b>+ Tambah Client</b> dan pilih preset (Google / Microsoft Entra / Custom).</div>';
+
+  $('#oa-count').textContent = String(o.accounts.length);
+  const now = Date.now();
+  $('#oa-list').innerHTML = o.accounts.length ? o.accounts.map((a) => {
+    const exp = a.oauth_expires_at > now
+      ? `<span class="muted small">s/d ${esc(fmtTime(a.oauth_expires_at))}</span>`
+      : '<span class="muted small">diperbarui saat dipakai</span>';
+    return `<tr>
+      <td><b>${esc(a.oauth_subject || a.label || `#${a.id}`)}</b>${a.oauth_subject && a.label && a.label !== a.oauth_subject ? ` <span class="label-chip">${esc(a.label)}</span>` : ''}</td>
+      <td>${esc(a.client_name || '—')}</td>
+      <td><button class="btn tiny" type="button" data-action="open-pool" data-id="${a.pool_id}">${esc(a.pool_name || a.pool_slug || '?')}</button></td>
+      <td>${statusBadge(a)}${a.last_error ? ` <span class="err-text small" title="${esc(a.last_error)}">${esc(trunc(a.last_error, 24))}</span>` : ''}</td>
+      <td>${exp}</td>
+      <td class="num">${fmtInt(a.total_requests)}</td>
+      <td class="actions">
+        <button class="btn tiny" type="button" data-action="oauth-refresh" data-id="${a.id}">Refresh</button>
+        <button class="btn tiny" type="button" data-action="toggle-key" data-id="${a.id}" data-enabled="${a.enabled ? 1 : 0}">${a.enabled ? 'Jeda' : 'Lanjut'}</button>
+        <button class="btn tiny danger" type="button" data-action="del-key" data-id="${a.id}">Hapus</button>
+      </td></tr>`;
+  }).join('') : '<tr><td colspan="7" class="empty">Belum ada akun OAuth. Buat client, lalu <b>Hubungkan akun</b>.</td></tr>';
+}
+
+function applyOAuthPreset(id, keepName = false) {
+  const pr = state.oauth.presets?.[id];
+  if (!pr) return;
+  if (!keepName) $('#oc-name').value = pr.name;
+  $('#oc-grant').value = pr.grant_type;
+  $('#oc-auth').value = pr.auth_url;
+  $('#oc-token').value = pr.token_url;
+  $('#oc-scopes').value = pr.scopes;
+  $('#oc-extra').value = pr.extra_params;
+  $('#oc-hint').textContent = pr.hint || '';
+  syncGrantRows();
+}
+
+function syncGrantRows() {
+  const g = $('#oc-grant').value;
+  $('#oc-auth-row').hidden = g !== 'authorization_code';
+  $('#oc-extra-row').hidden = g !== 'authorization_code';
+}
+
+function initClientForm(client) {
+  $('#oc-err').classList.add('hidden');
+  const presets = state.oauth.presets || {};
+  $('#oc-preset').innerHTML = Object.entries(presets).map(([k, v]) => `<option value="${k}">${esc(v.name)}</option>`).join('');
+  $('#oc-redirect-2').textContent = state.oauth.redirect;
+  $('#oc-id').value = client ? client.id : '';
+  $('#oc-secret').value = '';
+  if (client) {
+    $('#drawer-title').textContent = `Edit OAuth Client`;
+    $('#oc-preset').value = client.preset;
+    $('#oc-hint').textContent = presets[client.preset]?.hint || '';
+    $('#oc-name').value = client.name;
+    $('#oc-grant').value = client.grant_type;
+    $('#oc-auth').value = client.auth_url;
+    $('#oc-token').value = client.token_url;
+    $('#oc-cid').value = client.client_id;
+    $('#oc-scopes').value = client.scopes;
+    $('#oc-extra').value = client.extra_params;
+    $('#oc-secret-hint').textContent = client.client_secret_set ? `Kosongkan untuk tetap memakai secret lama (${client.client_secret_hint}).` : '';
+    syncGrantRows();
+  } else {
+    $('#oc-cid').value = '';
+    $('#oc-secret-hint').textContent = 'Disimpan di database server, tidak pernah ditampilkan lagi.';
+    $('#oc-preset').value = 'google';
+    applyOAuthPreset('google');
+  }
+}
+
+function initConnectForm({ clientId = null, poolId = null } = {}) {
+  $('#ocon-err').classList.add('hidden');
+  $('#ocon-rt').value = '';
+  $('#ocon-label').value = '';
+  const fill = () => {
+    const cs = state.oauth.clients;
+    $('#ocon-empty').hidden = !!cs.length;
+    $('#ocon-submit').disabled = !cs.length;
+    $('#ocon-client').innerHTML = cs.map((c) => `<option value="${c.id}">${esc(c.name)} — ${esc(GRANT_LABEL[c.grant_type])}</option>`).join('');
+    if (clientId) $('#ocon-client').value = String(clientId);
+    $('#ocon-pool').innerHTML = state.pools.map((p) => `<option value="${p.id}">${esc(p.name)} (/${esc(p.slug)})</option>`).join('');
+    const target = poolId ?? (typeof state.selectedPoolId === 'number' ? state.selectedPoolId : null);
+    if (target) $('#ocon-pool').value = String(target);
+    syncConnect();
+  };
+  if (!state.oauth.loaded) loadOAuth().then(fill);
+  else fill();
+}
+
+function syncConnect() {
+  const c = state.oauth.clients.find((x) => String(x.id) === $('#ocon-client').value);
+  const g = c?.grant_type;
+  $('#ocon-rt-row').hidden = g !== 'refresh_token';
+  $('#ocon-submit').textContent = g === 'authorization_code' ? 'Login & Hubungkan' : 'Hubungkan';
+  $('#ocon-hint').textContent = g === 'authorization_code'
+    ? 'Jendela login provider akan terbuka. Setelah login & izinkan, akun otomatis masuk ke provider yang dipilih.'
+    : g === 'client_credentials' ? 'Gateway langsung meminta token dengan client ID & secret, lalu menyimpannya sebagai akun.'
+    : g === 'refresh_token' ? 'Tempel refresh token. Gateway memvalidasinya dengan meminta access token sekarang.' : '';
+}
+
+window.addEventListener('message', (ev) => {
+  if (ev.origin !== window.location.origin || ev.data?.type !== 'zrp-oauth') return;
+  toast(ev.data.ok ? 'Akun OAuth terhubung' : 'Login OAuth gagal — lihat jendela login', ev.data.ok ? 'ok' : 'err');
+  if (ev.data.ok) closeDrawer();
+  if (state.section === 'oauth') loadOAuth();
+  if (state.section === 'pools') { loadPoolDetail(); loadPools(); }
+});
+
+/* ================= Terminal (log live) ================= */
+
+const term = { es: null, buf: [], paused: false, pending: [], max: 1000 };
+
+function setTermStatus(text, cls) {
+  const el = $('#term-status');
+  el.textContent = `● ${text}`;
+  el.className = `term-status ${cls}`;
+}
+
+const termMatch = (l) => (!$('#term-pool').value || l.pool_slug === $('#term-pool').value) && (!$('#term-errors').checked || l.status >= 400);
+
+function termLine(l) {
+  const time = new Date(l.ts).toLocaleTimeString('id-ID', { hour12: false });
+  const sc = l.status >= 500 || !l.status ? 's5' : l.status >= 400 ? 's4' : 's2';
+  const cache = l.input_tokens ? `${Math.round((l.cached_tokens / l.input_tokens) * 100)}%` : '-';
+  const dur = l.duration_ms >= 1000 ? `${(l.duration_ms / 1000).toFixed(1)}s` : `${l.duration_ms}ms`;
+  const pad = (v, n) => String(v ?? '').padEnd(n).slice(0, Math.max(n, String(v ?? '').length));
+  return `<span class="ln"><span class="t">${esc(time)}</span> <span class="${sc}">${esc(String(l.status).padStart(3))}</span> `
+    + `<span class="p">${esc(pad(l.pool_slug || '?', 12))}</span> <span class="m">${esc(pad(l.model || '-', 22))}</span> `
+    + `<span class="d">in ${esc(pad(fmtCompact(l.input_tokens), 6))} out ${esc(pad(fmtCompact(l.output_tokens), 6))} cache ${esc(pad(cache, 4))} ${esc(dur.padStart(6))}</span>`
+    + `${l.key ? ` <span class="d">key</span> ${esc(l.key)}` : ''}${l.gw_name ? ` <span class="d">gw</span> ${esc(l.gw_name)}` : ''}`
+    + `${l.error ? ` <span class="e">${esc(l.error)}</span>` : ''}</span>`;
+}
+
+function renderTerm() {
+  const box = $('#term');
+  const rows = term.buf.filter(termMatch);
+  box.innerHTML = rows.length ? rows.map(termLine).join('') : '<span class="empty-line">Menunggu request…</span>';
+  box.scrollTop = box.scrollHeight;
+}
+
+function pushTerm(l) {
+  term.buf.push(l);
+  if (term.buf.length > term.max) term.buf.splice(0, term.buf.length - term.max);
+  if (!termMatch(l)) return;
+  const box = $('#term');
+  const atBottom = box.scrollHeight - box.scrollTop - box.clientHeight < 40;
+  box.querySelector('.empty-line')?.remove();
+  box.insertAdjacentHTML('beforeend', termLine(l));
+  while (box.childElementCount > term.max) box.firstElementChild.remove();
+  if (atBottom) box.scrollTop = box.scrollHeight;
+}
+
+async function termStart() {
+  renderTermCmds();
+  if (term.es) return;
+  try {
+    const { logs } = await api('/logs?limit=200');
+    term.buf = logs.reverse();
+    renderTerm();
+  } catch (e) {
+    handleErr(e);
+  }
+  if (state.section !== 'terminal' || term.es) return;
+  const es = new EventSource('/admin/api/logs/stream');
+  term.es = es;
+  setTermStatus('menyambung…', 'off');
+  es.addEventListener('hello', () => setTermStatus(term.paused ? 'dijeda' : 'live', term.paused ? 'off' : 'live'));
+  es.addEventListener('log', (ev) => {
+    const l = JSON.parse(ev.data);
+    if (term.buf.length && l.id <= term.buf[term.buf.length - 1].id) return;
+    if (term.paused) {
+      term.pending.push(l);
+      setTermStatus(`dijeda · ${term.pending.length} baru`, 'off');
+      return;
+    }
+    pushTerm(l);
+  });
+  es.onerror = () => setTermStatus('terputus — menyambung ulang', 'off');
+}
+
+function termStop() {
+  term.es?.close();
+  term.es = null;
+}
+
+function renderTermCmds() {
+  const o = window.location.origin;
+  const tok = state.termToken || 'zra_TOKEN_ANDA';
+  $('#cmd-tui').textContent = `ZRP_URL=${o} ZRP_TOKEN=${tok} node tools/tui.mjs`;
+  $('#cmd-docker').textContent = `docker compose exec -e ZRP_URL=http://127.0.0.1:3600 -e ZRP_TOKEN=${tok} zro-pool node tools/tui.mjs`;
+  $('#cmd-plain').textContent = `ZRP_URL=${o} ZRP_TOKEN=${tok} node tools/tui.mjs --plain --errors | tee error.log`;
+  $('#cmd-curl').textContent = `curl -N ${o}/admin/api/logs/stream \\\n  -H "Authorization: Bearer ${tok}"`;
+  $('#term-token-hint').textContent = state.termToken ? 'token baru sudah disisipkan — salin sekarang, tidak ditampilkan lagi' : 'token disisipkan ke perintah di bawah';
+}
 
 /* ================= Key Gateway ================= */
 
@@ -1260,10 +1769,55 @@ document.addEventListener('click', (ev) => {
       selectPool(id);
       break;
     case 'pool-new':
-      selectPool('new');
+      openDrawer('pool-new');
       break;
-    case 'pool-new-cancel':
-      selectPool(state.pools[0]?.id ?? 'new');
+    case 'drawer':
+      openDrawer(btn.dataset.pane);
+      break;
+    case 'drawer-close':
+      closeDrawer();
+      break;
+    case 'pd-sub':
+      store.set('zrp_pd_sub', btn.dataset.sub);
+      showPdSub(btn.dataset.sub);
+      break;
+    case 'open-pool-settings':
+      selectPool(id);
+      showPdSub('settings');
+      break;
+    case 'oauth-client-new':
+      openDrawer('oauth-client');
+      break;
+    case 'oc-edit':
+      openDrawer('oauth-client', { client: state.oauth.clients.find((c) => c.id === id) });
+      break;
+    case 'oc-connect':
+      openDrawer('oauth-connect', { clientId: id });
+      break;
+    case 'oc-del':
+      armDelete(btn, () => api(`/oauth/clients/${id}`, { method: 'DELETE' })
+        .then(() => { toast('OAuth client dihapus'); loadOAuth(); })
+        .catch(handleErr));
+      break;
+    case 'oauth-refresh':
+      keyAction(`/keys/${id}/oauth/refresh`, { method: 'POST' }, 'Access token diperbarui');
+      break;
+    case 'term-pause':
+      term.paused = !term.paused;
+      btn.textContent = term.paused ? 'Lanjut' : 'Jeda';
+      if (!term.paused) {
+        for (const l of term.pending.splice(0)) pushTerm(l);
+        setTermStatus('live', 'live');
+      } else setTermStatus('dijeda', 'off');
+      break;
+    case 'term-clear':
+      term.buf = [];
+      renderTerm();
+      break;
+    case 'term-token':
+      api('/tokens', { method: 'POST', body: { name: 'tui' } })
+        .then((r) => { state.termToken = r.token; renderTermCmds(); toast('Token TUI dibuat & disisipkan ke perintah'); })
+        .catch(handleErr);
       break;
     case 'pool-default':
       api('/settings', { method: 'PATCH', body: { default_pool_id: state.selectedPoolId } })
@@ -1363,6 +1917,27 @@ document.addEventListener('change', (ev) => {
     return;
   }
 
+  if (el.id === 'pool-select-mobile') {
+    selectPool(Number(el.value));
+    return;
+  }
+  if (el.id === 'term-pool' || el.id === 'term-errors') {
+    renderTerm();
+    return;
+  }
+  if (el.id === 'oc-preset') {
+    if (!$('#oc-id').value) applyOAuthPreset(el.value);
+    else $('#oc-hint').textContent = state.oauth.presets?.[el.value]?.hint || '';
+    return;
+  }
+  if (el.id === 'oc-grant') {
+    syncGrantRows();
+    return;
+  }
+  if (el.id === 'ocon-client') {
+    syncConnect();
+    return;
+  }
   if (el.id === 'u-model-pool') {
     state.usageModelPool = el.value;
     if (state.usage) renderUsageModels(state.usage, providerColors(state.usage.providers));
@@ -1449,13 +2024,15 @@ $('#pool-new-form').addEventListener('submit', async (ev) => {
         model_patterns: $('#pn-patterns').value,
       },
     });
-    toast(`Pool "${r.slug}" dibuat — sekarang tambahkan key upstream`);
+    toast(`Provider "${r.slug}" dibuat — sekarang tambahkan key`);
     form.reset();
     $('#pn-preset').value = 'custom';
     applyFormat('pn', 'openai');
+    closeDrawer();
     await loadPools();
     selectPool(r.id);
-    $('#add-keys-text').focus();
+    showPdSub('keys');
+    openDrawer('add-keys');
   } catch (e) {
     if (e.status === 401) return;
     errEl.textContent = e.message;
@@ -1484,6 +2061,9 @@ $('#pool-form').addEventListener('submit', async (ev) => {
     routing_mode: $('#pf-routing').value,
     queue_timeout_ms: Math.round(seconds * 1000),
     failback: $('#pf-failback').checked,
+    auto_cache: $('#pf-auto-cache').checked,
+    cache_key: $('#pf-cache-key').checked,
+    sticky_wait_ms: Math.round(Math.max(0, Math.min(30, Number($('#pf-sticky').value) || 0)) * 1000),
     model_patterns: $('#pf-patterns').value,
   }, 'Pengaturan pool disimpan');
   busy(form, false);
@@ -1505,12 +2085,88 @@ $('#add-key-form').addEventListener('submit', async (ev) => {
     toast(`${r.added} key ditambahkan ke ${p.name}, ${r.duplicates} duplikat`);
     $('#add-keys-text').value = '';
     $('#add-key-label').value = '';
+    closeDrawer();
     await Promise.all([loadPoolDetail(), loadPools()]);
   } catch (e) {
     handleErr(e);
   } finally {
     busy(form, false);
   }
+});
+
+/* ---- OAuth client & connect ---- */
+
+$('#oc-form').addEventListener('submit', async (ev) => {
+  ev.preventDefault();
+  const form = ev.currentTarget;
+  const err = $('#oc-err');
+  err.classList.add('hidden');
+  const id = $('#oc-id').value;
+  const body = {
+    name: $('#oc-name').value.trim(),
+    preset: $('#oc-preset').value,
+    grant_type: $('#oc-grant').value,
+    auth_url: $('#oc-auth').value.trim(),
+    token_url: $('#oc-token').value.trim(),
+    client_id: $('#oc-cid').value.trim(),
+    scopes: $('#oc-scopes').value.trim(),
+    extra_params: $('#oc-extra').value.trim(),
+  };
+  if ($('#oc-secret').value) body.client_secret = $('#oc-secret').value;
+  busy(form, true);
+  try {
+    await api(id ? `/oauth/clients/${id}` : '/oauth/clients', { method: id ? 'PATCH' : 'POST', body });
+    toast(id ? 'OAuth client disimpan' : 'OAuth client dibuat — sekarang hubungkan akun');
+    closeDrawer();
+    await loadOAuth();
+  } catch (e) {
+    if (e.status === 401) return;
+    err.textContent = e.message;
+    err.classList.remove('hidden');
+  } finally {
+    busy(form, false);
+  }
+});
+
+$('#ocon-form').addEventListener('submit', async (ev) => {
+  ev.preventDefault();
+  const form = ev.currentTarget;
+  const err = $('#ocon-err');
+  err.classList.add('hidden');
+  const cid = $('#ocon-client').value;
+  const c = state.oauth.clients.find((x) => String(x.id) === cid);
+  if (!c) return;
+  const body = { pool_id: Number($('#ocon-pool').value), label: $('#ocon-label').value.trim() };
+  busy(form, true);
+  try {
+    if (c.grant_type === 'authorization_code') {
+      const r = await api(`/oauth/clients/${cid}/authorize`, { method: 'POST', body });
+      const w = window.open(r.url, 'zrp-oauth', 'width=520,height=720');
+      const hint = $('#ocon-hint');
+      if (!w) {
+        hint.innerHTML = `Pop-up diblokir browser. <a href="${esc(r.url)}" target="_blank" rel="noopener">Buka halaman login</a>, lalu kembali ke sini.`;
+      } else {
+        hint.textContent = 'Selesaikan login di jendela baru… dashboard otomatis diperbarui.';
+      }
+    } else {
+      if (c.grant_type === 'refresh_token') body.refresh_token = $('#ocon-rt').value.trim();
+      await api(`/oauth/clients/${cid}/connect`, { method: 'POST', body });
+      toast('Akun OAuth terhubung');
+      closeDrawer();
+      if (state.section === 'oauth') await loadOAuth();
+      if (state.section === 'pools') await Promise.all([loadPoolDetail(), loadPools()]);
+    }
+  } catch (e) {
+    if (e.status === 401) return;
+    err.textContent = e.message;
+    err.classList.remove('hidden');
+  } finally {
+    busy(form, false);
+  }
+});
+
+document.addEventListener('keydown', (ev) => {
+  if (ev.key === 'Escape' && !$('#drawer').hidden) closeDrawer();
 });
 
 /* ---- buat gateway key ---- */
@@ -1639,7 +2295,7 @@ function poll() {
   else if (state.section === 'pools' && typeof state.selectedPoolId === 'number') {
     loadPoolDetail();
     loadPools().then(renderPoolHeader);
-  }
+  } else if (state.section === 'oauth' && $('#drawer').hidden) loadOAuth();
 }
 
 // auto-refresh tiap 10 detik (hanya saat tab terlihat & sudah login)
@@ -1662,7 +2318,11 @@ window.addEventListener('resize', () => {
   resizeTimer = setTimeout(() => {
     if (state.stats) drawChart($('#chart'), state.stats.hourly ?? []);
     if (state.poolStats) drawChart($('#pd-chart'), state.poolStats.hourly ?? []);
-    if (state.usage && state.section === 'usage') renderUsageChart(state.usage, providerColors(state.usage.providers));
+    if (state.usage && state.section === 'usage') {
+      const colors = providerColors(state.usage.providers);
+      renderUsageChart(state.usage, colors);
+      renderCacheChart(state.usage, colors);
+    }
   }, 150);
 });
 

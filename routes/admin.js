@@ -8,6 +8,11 @@ import {
   readAdminUser, loginAllowed, recordLoginFailure, clearLoginFailures, createAdminToken,
 } from '../lib/auth.js';
 import { pools } from '../lib/pool.js';
+import { logBus } from '../lib/logbus.js';
+import {
+  OAUTH_PRESETS, GRANT_TYPES, listClients, getClient, clientKeyCount, listAccounts, createClientRow, updateClientRow,
+  deleteClientRow, connectDirect, insertOAuthKey, startAuthorization, finishAuthorization, refreshKey, maskToken,
+} from '../lib/oauth.js';
 import { VERSION, refreshModels, cachedModels } from '../lib/proxy.js';
 import { API_FORMATS, AUTH_STYLES, FORMAT_AUTH_DEFAULTS, usesModels } from '../lib/adapters.js';
 
@@ -49,7 +54,7 @@ function keyView(row, mem, now = Date.now()) {
     id: row.id,
     pool_id: row.pool_id,
     label: row.label,
-    key_masked: maskKey(row.key),
+    key_masked: row.oauth_client_id != null ? `OAuth · ${row.oauth_subject || row.label || '#' + row.id}` : maskKey(row.key),
     enabled: !!row.enabled,
     status,
     concurrency_limit: row.concurrency_limit,
@@ -63,6 +68,11 @@ function keyView(row, mem, now = Date.now()) {
     total_cached_tokens: row.total_cached_tokens,
     cache_hit_rate: row.total_input_tokens > 0 ? row.total_cached_tokens / row.total_input_tokens : 0,
     last_used_at: row.last_used_at,
+    is_oauth: row.oauth_client_id != null,
+    oauth_client_id: row.oauth_client_id ?? null,
+    oauth_subject: row.oauth_subject || '',
+    oauth_expires_at: row.oauth_expires_at || 0,
+    oauth_has_refresh: !!row.oauth_refresh_token,
   };
 }
 
@@ -85,6 +95,9 @@ function poolView(p, last24h) {
     queue_timeout_ms: c.queue_timeout_ms,
     failback: c.failback,
     model_patterns: c.model_patterns,
+    auto_cache: !!c.auto_cache,
+    cache_key: !!c.cache_key,
+    sticky_wait_ms: c.sticky_wait_ms,
     models: cachedModels(p),
     models_cached_at: c.models_cached_at,
     is_default: Number(getSetting('default_pool_id', '0')) === c.id,
@@ -107,9 +120,10 @@ function poolInput(b, base = null) {
     ? { slug: base.slug, name: base.name, base_url: base.base_url, api_format: base.api_format, auth_style: base.auth_style,
         auth_name: base.auth_name, enabled: base.enabled ? 1 : 0,
         routing_mode: base.routing_mode, queue_timeout_ms: base.queue_timeout_ms, failback: base.failback ? 1 : 0,
-        model_patterns: base.model_patterns }
+        model_patterns: base.model_patterns, auto_cache: base.auto_cache ? 1 : 0, cache_key: base.cache_key ? 1 : 0,
+        sticky_wait_ms: base.sticky_wait_ms }
     : { slug: '', name: '', base_url: '', api_format: 'openai', auth_style: 'bearer', auth_name: '', enabled: 1, routing_mode: 'affinity', queue_timeout_ms: 30000,
-        failback: 1, model_patterns: '' };
+        failback: 1, model_patterns: '', auto_cache: 1, cache_key: 0, sticky_wait_ms: 2000 };
 
   if (b.slug != null) out.slug = String(b.slug).trim().toLowerCase();
   if (!SLUG_RE.test(out.slug)) return { error: 'slug wajib: huruf kecil/angka/-/_ (maks 40), mis. "openrouter"' };
@@ -154,6 +168,13 @@ function poolInput(b, base = null) {
     out.queue_timeout_ms = Math.round(t);
   }
   if (b.failback != null) out.failback = b.failback ? 1 : 0;
+  if (b.auto_cache != null) out.auto_cache = b.auto_cache ? 1 : 0;
+  if (b.cache_key != null) out.cache_key = b.cache_key ? 1 : 0;
+  if (b.sticky_wait_ms != null) {
+    const w = Number(b.sticky_wait_ms);
+    if (!Number.isFinite(w) || w < 0 || w > 30000) return { error: 'sticky_wait_ms 0–30000' };
+    out.sticky_wait_ms = Math.round(w);
+  }
   if (b.enabled != null) out.enabled = b.enabled ? 1 : 0;
   if (b.model_patterns != null) {
     const src = Array.isArray(b.model_patterns) ? b.model_patterns.join('\n') : String(b.model_patterns);
@@ -212,12 +233,14 @@ const usageCols = `COUNT(*) AS requests,
   COALESCE(SUM(input_tokens),0) AS input_tokens,
   COALESCE(SUM(output_tokens),0) AS output_tokens,
   COALESCE(SUM(cached_tokens),0) AS cached_tokens,
+  COALESCE(SUM(cache_write_tokens),0) AS cache_write_tokens,
   COALESCE(SUM(duration_ms),0) AS duration_ms`;
 const usageQuery = {
   byPool: db.prepare(`SELECT pool_id, ${usageCols} FROM request_log WHERE ts >= @since GROUP BY pool_id`),
   series: db.prepare(`
     SELECT pool_id, CAST((ts - @origin) / @bucket AS INTEGER) AS b, COUNT(*) AS requests,
-           COALESCE(SUM(input_tokens + output_tokens),0) AS tokens
+           COALESCE(SUM(input_tokens + output_tokens),0) AS tokens,
+           COALESCE(SUM(input_tokens),0) AS input, COALESCE(SUM(cached_tokens),0) AS cached
     FROM request_log WHERE ts >= @since GROUP BY pool_id, b`),
   byModel: db.prepare(`SELECT pool_id, model, ${usageCols} FROM request_log WHERE ts >= @since GROUP BY pool_id, model ORDER BY requests DESC LIMIT 200`),
   byGateway: db.prepare(`SELECT gw_key_id, pool_id, ${usageCols} FROM request_log WHERE ts >= @since GROUP BY gw_key_id, pool_id`),
@@ -231,6 +254,8 @@ function usageRow(r) {
     input_tokens: input,
     output_tokens: r.output_tokens || 0,
     cached_tokens: r.cached_tokens || 0,
+    cache_write_tokens: r.cache_write_tokens || 0,
+    uncached_input_tokens: Math.max(0, input - (r.cached_tokens || 0) - (r.cache_write_tokens || 0)),
     total_tokens: input + (r.output_tokens || 0),
     cache_hit_rate: input > 0 ? (r.cached_tokens || 0) / input : 0,
     error_rate: r.requests ? (r.errors || 0) / r.requests : 0,
@@ -260,7 +285,8 @@ export function usageReport(range, tzMinutes) {
       const m = meta.get(id);
       providers.set(id, {
         pool_id: id, slug: slug(id), name: name(id), api_format: m?.api_format ?? null, deleted: !m,
-        ...usageRow({}), series: { requests: Array(nBuckets).fill(0), tokens: Array(nBuckets).fill(0) },
+        ...usageRow({}),
+        series: { requests: Array(nBuckets).fill(0), tokens: Array(nBuckets).fill(0), input: Array(nBuckets).fill(0), cached: Array(nBuckets).fill(0) },
       });
     }
     return providers.get(id);
@@ -273,10 +299,12 @@ export function usageReport(range, tzMinutes) {
     const p = ensure(r.pool_id);
     p.series.requests[i] = r.requests;
     p.series.tokens[i] = r.tokens;
+    p.series.input[i] = r.input;
+    p.series.cached[i] = r.cached;
   }
 
   const totals = usageRow(usageQuery.byPool.all({ since }).reduce((a, r) => {
-    for (const k of ['requests', 'errors', 'input_tokens', 'output_tokens', 'cached_tokens', 'duration_ms']) a[k] = (a[k] || 0) + (r[k] || 0);
+    for (const k of ['requests', 'errors', 'input_tokens', 'output_tokens', 'cached_tokens', 'cache_write_tokens', 'duration_ms']) a[k] = (a[k] || 0) + (r[k] || 0);
     return a;
   }, {}));
 
@@ -296,7 +324,7 @@ export function usageReport(range, tzMinutes) {
       });
     }
     const g = gateways.get(id);
-    for (const k of ['requests', 'errors', 'input_tokens', 'output_tokens', 'cached_tokens', 'duration_ms']) g._acc[k] = (g._acc[k] || 0) + (r[k] || 0);
+    for (const k of ['requests', 'errors', 'input_tokens', 'output_tokens', 'cached_tokens', 'cache_write_tokens', 'duration_ms']) g._acc[k] = (g._acc[k] || 0) + (r[k] || 0);
     g.per_pool.push({ pool_id: r.pool_id, slug: slug(r.pool_id), requests: r.requests, total_tokens: (r.input_tokens || 0) + (r.output_tokens || 0) });
   }
   const gatewayList = [...gateways.values()].map(({ _acc, ...g }) => ({
@@ -594,6 +622,213 @@ export function registerAdminRoutes(app) {
       else setSetting('default_pool_id', String(Number(b.default_pool_id)));
     }
     return { ok: true };
+  });
+
+
+  // ---- OAuth2 upstream accounts ------------------------------------------------------
+  const clientView = (c) => ({
+    id: c.id, name: c.name, preset: c.preset, grant_type: c.grant_type, auth_url: c.auth_url, token_url: c.token_url,
+    client_id: c.client_id, client_secret_set: !!c.client_secret, client_secret_hint: maskToken(c.client_secret),
+    scopes: c.scopes, extra_params: c.extra_params, created_at: c.created_at, accounts: clientKeyCount(c.id),
+  });
+  const isHttpUrl = (u) => { try { return ['http:', 'https:'].includes(new URL(u).protocol); } catch { return false; } };
+
+  function clientInput(b, base = null) {
+    const out = base ? { ...base } : { name: '', preset: 'custom', grant_type: 'authorization_code', auth_url: '', token_url: '', client_id: '', client_secret: '', scopes: '', extra_params: '' };
+    for (const k of ['name', 'preset', 'grant_type', 'auth_url', 'token_url', 'client_id', 'scopes', 'extra_params']) {
+      if (b[k] != null) out[k] = String(b[k]).trim();
+    }
+    if (b.client_secret != null && b.client_secret !== '') out.client_secret = String(b.client_secret).trim(); // empty = keep
+    if (!out.name) return { error: 'name wajib' };
+    if (!OAUTH_PRESETS[out.preset]) return { error: `preset: ${Object.keys(OAUTH_PRESETS).join(' | ')}` };
+    if (!GRANT_TYPES.includes(out.grant_type)) return { error: `grant_type: ${GRANT_TYPES.join(' | ')}` };
+    if (!isHttpUrl(out.token_url)) return { error: 'token_url wajib (http/https)' };
+    if (out.grant_type === 'authorization_code' && !isHttpUrl(out.auth_url)) return { error: 'auth_url wajib untuk authorization_code' };
+    if (out.auth_url && !isHttpUrl(out.auth_url)) return { error: 'auth_url harus http/https' };
+    if (!out.client_id) return { error: 'client_id wajib' };
+    if (out.grant_type === 'client_credentials' && !out.client_secret) return { error: 'client_secret wajib untuk client_credentials' };
+    return { data: out };
+  }
+
+  const publicBase = (request) => (process.env.PUBLIC_URL || `${request.protocol}://${request.host}`).replace(/\/+$/, '');
+  const redirectUriFor = (request) => `${publicBase(request)}/admin/oauth/callback`;
+
+  app.get('/admin/api/oauth/presets', async (request) => ({ presets: OAUTH_PRESETS, redirect_uri: redirectUriFor(request) }));
+
+  app.get('/admin/api/oauth/clients', async (request) => ({ clients: listClients().map(clientView), redirect_uri: redirectUriFor(request) }));
+
+  app.post('/admin/api/oauth/clients', async (request, reply) => {
+    const { data, error } = clientInput(jsonBody(request));
+    if (error) return bad(reply, error);
+    return { id: createClientRow(data) };
+  });
+
+  app.patch('/admin/api/oauth/clients/:id', async (request, reply) => {
+    const c = getClient(request.params.id);
+    if (!c) return notFound(reply, 'OAuth client');
+    const { data, error } = clientInput(jsonBody(request), c);
+    if (error) return bad(reply, error);
+    updateClientRow({ ...data, id: c.id });
+    return { ok: true };
+  });
+
+  app.delete('/admin/api/oauth/clients/:id', async (request, reply) => {
+    const c = getClient(request.params.id);
+    if (!c) return notFound(reply, 'OAuth client');
+    const n = clientKeyCount(c.id);
+    if (n) return bad(reply, `masih dipakai ${n} akun — hapus akunnya dulu dari pool`);
+    deleteClientRow(c.id);
+    return { ok: true };
+  });
+
+  app.get('/admin/api/oauth/accounts', async () => {
+    const now = Date.now();
+    return {
+      accounts: listAccounts().map((r) => ({
+        ...keyView(r, pools.get(r.pool_id)?.keys.get(r.id), now),
+        pool_slug: r.pool_slug, pool_name: r.pool_name, client_name: r.client_name,
+      })),
+    };
+  });
+
+  // connect without a browser: client_credentials, or a pasted refresh token
+  app.post('/admin/api/oauth/clients/:id/connect', async (request, reply) => {
+    const c = getClient(request.params.id);
+    if (!c) return notFound(reply, 'OAuth client');
+    const b = jsonBody(request);
+    const pool = pools.get(b.pool_id);
+    if (!pool) return bad(reply, 'pool_id tidak ditemukan');
+    const refreshToken = b.refresh_token ? String(b.refresh_token).trim() : null;
+    if (c.grant_type !== 'client_credentials' && !refreshToken) {
+      return bad(reply, 'client ini pakai login browser — gunakan /authorize, atau kirim refresh_token');
+    }
+    try {
+      const tokens = await connectDirect(c, { refreshToken });
+      const id = insertOAuthKey({ poolId: pool.id, client: c, tokens, refreshToken, label: b.label });
+      pool.reloadKeys();
+      return { key_id: id, subject: tokens.subject, expires_at: tokens.expires_at };
+    } catch (e) {
+      return bad(reply, e.message);
+    }
+  });
+
+  // start the browser flow (authorization code + PKCE) → returns the provider URL to open
+  app.post('/admin/api/oauth/clients/:id/authorize', async (request, reply) => {
+    const c = getClient(request.params.id);
+    if (!c) return notFound(reply, 'OAuth client');
+    const b = jsonBody(request);
+    if (!pools.get(b.pool_id)) return bad(reply, 'pool_id tidak ditemukan');
+    try {
+      const r = startAuthorization(c, { poolId: Number(b.pool_id), redirectUri: redirectUriFor(request), label: b.label });
+      return { url: r.url, redirect_uri: redirectUriFor(request) };
+    } catch (e) {
+      return bad(reply, e.message);
+    }
+  });
+
+  app.post('/admin/api/keys/:id/oauth/refresh', async (request, reply) => {
+    const id = Number(request.params.id);
+    const pool = pools.ownerOfKey(id);
+    const key = pool?.keys.get(id);
+    if (!key || key.oauth_client_id == null) return notFound(reply, 'akun OAuth');
+    try {
+      await refreshKey(key);
+      stmt.resetUpstream.run(id);
+      pool.reloadKeys();
+      return { ok: true, expires_at: key.oauth_expires_at };
+    } catch (e) {
+      return bad(reply, e.message);
+    }
+  });
+
+  // provider redirects the admin's browser here; state (single use, 10 min) binds it to the flow
+  app.get('/admin/oauth/callback', async (request, reply) => {
+    const { code, state, error, error_description: desc } = request.query || {};
+    let ok = false;
+    let message;
+    if (error) message = `Login dibatalkan / ditolak: ${desc || error}`;
+    else if (!code || !state) message = 'Parameter code/state tidak ada.';
+    else {
+      try {
+        const r = await finishAuthorization(String(state), String(code));
+        pools.get(r.poolId)?.reloadKeys();
+        ok = true;
+        message = `Akun ${r.subject || ''} terhubung ke pool. Jendela ini boleh ditutup.`;
+      } catch (e) {
+        message = e.message;
+      }
+    }
+    const safe = String(message).replace(/[&<>"']/g, (ch) => `&#${ch.charCodeAt(0)};`);
+    reply.code(ok ? 200 : 400).type('text/html; charset=utf-8').header('cache-control', 'no-store');
+    return `<!doctype html><html lang="id"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>OAuth — Zro Pool</title><style>body{font:15px system-ui,sans-serif;background:#0a0e16;color:#e6eaf2;display:grid;place-items:center;min-height:100vh;margin:0;padding:16px}
+.c{max-width:440px;background:#121a2a;border:1px solid #1f2a3c;border-radius:12px;padding:22px}.t{font-weight:700;color:${ok ? '#4ade80' : '#fca5a5'};margin-bottom:8px}a{color:#93b8ff}</style></head>
+<body><div class="c"><div class="t">${ok ? 'Berhasil' : 'Gagal'}</div><div>${safe}</div><p><a href="/admin">Kembali ke dashboard</a></p></div>
+<script>try{window.opener&&window.opener.postMessage({type:'zrp-oauth',ok:${ok}},location.origin);${ok ? 'setTimeout(function(){window.close()},1500);' : ''}}catch(e){}</script></body></html>`;
+  });
+
+  // ---- request logs (recent + live stream) --------------------------------------
+  const logFilter = (q) => ({
+    pool: q.pool_id != null && q.pool_id !== '' ? Number(q.pool_id) : null,
+    errors: q.errors === '1' || q.errors === 'true' ? 1 : 0,
+  });
+  const logView = (r) => ({
+    id: r.id, ts: r.ts, pool_id: r.pool_id, pool_slug: r.pool_slug ?? null, gw_key_id: r.gw_key_id, gw_name: r.gw_name ?? null,
+    key_id: r.upstream_key_id, key: r.upstream_key_id == null ? null : r.key_label || maskKey(r.key_raw || ''),
+    model: r.model, status: r.status, upstream_status: r.upstream_status,
+    input_tokens: r.input_tokens, output_tokens: r.output_tokens, cached_tokens: r.cached_tokens,
+    cache_write_tokens: r.cache_write_tokens, duration_ms: r.duration_ms, error: r.error,
+  });
+
+  // GET /admin/api/logs?limit=100&pool_id=&errors=1&before=<id>
+  app.get('/admin/api/logs', async (request) => {
+    const q = request.query || {};
+    const f = logFilter(q);
+    const limit = Math.min(500, Math.max(1, Number(q.limit) || 100));
+    const before = q.before ? Number(q.before) : null;
+    return { logs: stmt.recentLogs.all({ ...f, before, limit }).map(logView) };
+  });
+
+  const openStreams = new Set();
+  app.addHook('onClose', async () => {
+    for (const end of openStreams) end();
+  });
+
+  // GET /admin/api/logs/stream?pool_id=&errors=1  (Server-Sent Events, one `log` event per finished request)
+  app.get('/admin/api/logs/stream', async (request, reply) => {
+    const f = logFilter(request.query || {});
+    reply.hijack();
+    const res = reply.raw;
+    res.writeHead(200, {
+      'content-type': 'text/event-stream; charset=utf-8',
+      'cache-control': 'no-cache, no-transform',
+      connection: 'keep-alive',
+      'x-accel-buffering': 'no', // nginx/caddy: don't buffer the stream
+    });
+    res.write(`event: hello\ndata: ${JSON.stringify({ ts: Date.now(), filter: f })}\n\n`);
+    const gwNames = new Map(stmt.listGateway.all().map((g) => [g.id, g.name]));
+    const onLog = (e) => {
+      if (f.pool != null && e.pool_id !== f.pool) return;
+      if (f.errors && e.status < 400) return;
+      if (e.gw_key_id != null && !gwNames.has(e.gw_key_id)) {
+        for (const g of stmt.listGateway.all()) gwNames.set(g.id, g.name);
+      }
+      res.write(`event: log\nid: ${e.id}\ndata: ${JSON.stringify({ ...e, gw_name: gwNames.get(e.gw_key_id) ?? null })}\n\n`);
+    };
+    const ping = setInterval(() => res.write(`: ping ${Date.now()}\n\n`), 15_000);
+    logBus.on('log', onLog);
+    const stop = () => {
+      clearInterval(ping);
+      logBus.off('log', onLog);
+      openStreams.delete(end);
+    };
+    const end = () => {
+      stop();
+      try { res.end(); } catch { /* closed */ }
+    };
+    openStreams.add(end);
+    request.raw.on('close', stop);
+    res.on('error', stop);
   });
 
   // ---- usage per provider ---------------------------------------------------------

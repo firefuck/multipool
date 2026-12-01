@@ -32,6 +32,7 @@ COPY server.js ./
 COPY lib/ ./lib/
 COPY routes/ ./routes/
 COPY public/ ./public/
+COPY tools/ ./tools/
 
 # User `node` adalah user non-root bawaan image resmi Node.
 # /data = lokasi SQLite (titik mount volume) supaya DB bertahan rebuild.

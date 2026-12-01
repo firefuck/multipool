@@ -19,6 +19,7 @@ Bahasa UI dashboard: **Indonesia**. Komentar kode: Inggris ringkas.
 | TRUST_PROXY | (kosong) | Set `1` kalau di belakang reverse proxy |
 | LOG_LEVEL | info | Log level pino |
 | LOG_RETENTION_DAYS | 30 | Retensi request_log (hari) |
+| PUBLIC_URL | (otomatis) | URL publik untuk redirect URI OAuth |
 
 ## Semantik inti
 - **Pool** (tabel `pools`): `slug` (`^[a-z0-9][a-z0-9_-]{0,39}$`, bukan `v1/admin/api/healthz`), `name`, `base_url` (termasuk path versi, mis. `https://openrouter.ai/api/v1`; target = base_url + bagian path setelah `/v1`), `api_format` (`openai` | `anthropic` | `gemini` | `generic`), `auth_style` (`bearer` | `header` | `query`) + `auth_name` (nama header / query param; default per format: anthropic `header x-api-key`, gemini `header x-goog-api-key`, lainnya `bearer`), `enabled`, `routing_mode`, `queue_timeout_ms`, `failback`, `model_patterns` (glob `*`/`?`, per baris/koma, case-insensitive), cache daftar model. Semua setting routing di bawah berlaku **per pool**. Key upstream, sesi affinity (hash termasuk pool id), dan `request_log` terikat ke pool (`pool_id`).
@@ -86,6 +87,17 @@ Auth: cookie `zrp_admin` (dashboard) **atau** `Authorization: Bearer zra_...` (t
   "pools": ["... hanya tanpa pool_id: sama seperti GET /pools ..."]
 }
 ```
+
+## v2.3 — cache, log live, OAuth
+- **Pool**: `auto_cache` (bool, default true; anthropic: sisipkan `cache_control: {type:"ephemeral"}` pada tool terakhir, blok system terakhir, blok terakhir turn terakhir, dan blok terakhir user turn sebelumnya — maks 4), `cache_key` (bool, default false; openai: set `prompt_cache_key = "zrp-" + 32 hex hash kepala percakapan` pada `/chat/completions` & `/responses` bila klien tidak mengirimnya), `sticky_wait_ms` (0–30000, default 2000; affinity: key yang dipin & sehat tapi penuh ditunggu sampai batas ini sebelum memilih key lain).
+- Antrean: menunggu notifikasi atau timeout tanpa melempar error; batas akhir tetap `queue_timeout_ms`.
+- `request_log.cache_write_tokens` (Anthropic `cache_creation_input_tokens`). Usage: `cache_write_tokens`, `uncached_input_tokens`, `series.input` & `series.cached` per bucket.
+- **Log**: `GET /admin/api/logs?limit=1..500&pool_id=&errors=1&before=<id>` → `{logs:[{id, ts, pool_id, pool_slug, gw_key_id, gw_name, key_id, key, model, status, upstream_status, input_tokens, output_tokens, cached_tokens, cache_write_tokens, duration_ms, error}]}` (terbaru dulu). `GET /admin/api/logs/stream?pool_id=&errors=1` → SSE: `event: hello`, lalu `event: log` + `id:` + `data:` (bentuk sama + `method`, `path`, `stream`), komentar ping tiap 15 dtk.
+- **OAuth**: tabel `oauth_clients {name, preset: google|microsoft|custom, grant_type: authorization_code|client_credentials|refresh_token, auth_url, token_url, client_id, client_secret, scopes, extra_params}`; kolom `upstream_keys.oauth_client_id, oauth_refresh_token, oauth_access_token, oauth_expires_at, oauth_subject` (key OAuth: `key` = placeholder unik `oauth:<client>:<hex>`).
+  - Access token dibuat ulang bila tersisa < 60 dtk (satu refresh per key sekaligus). Upstream 401/403 pada key OAuth → paksa refresh sekali dalam request itu lalu ulang; refresh ditolak (`invalid_grant`/`invalid_client`/401) → key `dead`.
+  - `GET /admin/api/oauth/presets` · `GET|POST /admin/api/oauth/clients` (secret tidak pernah dikembalikan; `client_secret_set`, `client_secret_hint`) · `PATCH|DELETE /admin/api/oauth/clients/:id` (DELETE ditolak 400 bila masih ada akun) · `POST /admin/api/oauth/clients/:id/connect {pool_id, label?, refresh_token?}` · `POST /admin/api/oauth/clients/:id/authorize {pool_id, label?}` → `{url, redirect_uri}` (PKCE S256, state acak sekali pakai, 10 menit) · `GET /admin/oauth/callback?code&state` (HTML, `postMessage({type:'zrp-oauth', ok})` ke opener) · `GET /admin/api/oauth/accounts` · `POST /admin/api/keys/:id/oauth/refresh`.
+  - Redirect URI = `PUBLIC_URL` atau `{protocol}://{host}` request + `/admin/oauth/callback`.
+- **TUI** `tools/tui.mjs` (node builtins saja): `ZRP_URL`, `ZRP_TOKEN` (zra_), `--pool`, `--errors`, `--history`, `--plain`.
 
 ## Migrasi dari v1
 Database v2.0 → v2.1: kolom `api_format` (default `openai`) & `auth_name` ditambah; `auth_style = 'x-api-key'` → `header` + `x-api-key`.
