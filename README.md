@@ -14,7 +14,8 @@ Sejak v2, satu instance zro-pool bisa menampung **banyak pool sekaligus** (mis. 
 | `/v1/*` + **key pool** | gateway key khusus satu pool | pool milik key itu |
 | `/v1/*` + **master key** | gateway key "semua pool" | otomatis dari `model`: ① prefix `slug/model` (prefix dibuang sebelum ke upstream) → ② pola model pool (`glm-*`) → ③ daftar model pool (`GET /models` upstream, cache 10 menit) → ④ pool default |
 
-- `GET /v1/models` dengan master key → gabungan semua pool, id berformat `slug/model` (langsung bisa dipakai).
+- `GET /v1/models` dengan master key → gabungan semua pool, id berformat `slug/model` (langsung bisa dipakai), `owned_by` = slug pool.
+- **Model sama di beberapa provider:** tanpa prefix → **ditolak 400** (`code: "ambiguous_model"`) dengan daftar pilihan, mis. `groq/llama-4, openrouter/llama-4`. Pakai prefix, atau isi **pola model** di satu pool untuk menjadikannya pilihan default model itu.
 - Response sukses membawa header `x-zro-pool: {slug}` supaya kelihatan pool mana yang melayani.
 - **REST API admin** (`/admin/api/*`) bisa dipakai tanpa dashboard pakai **token admin** `zra_...` (`Authorization: Bearer zra_...`), dibuat di tab **API & Endpoint**. Daftar endpoint lengkap ada di [SPEC.md](SPEC.md) dan di dashboard.
 - Upgrade dari v1 otomatis: data lama jadi pool `zro` (id 1), gateway key lama tetap khusus pool itu.
@@ -62,6 +63,16 @@ curl "http://localhost:3600/p/context/v1/scrape?url=https://example.com" -H "Aut
 ```
 
 Fitur yang **tidak** diterjemahkan: `n > 1` untuk Anthropic, `logprobs`, audio, dan endpoint selain chat (`/embeddings`, `/images`, ...) — untuk itu pakai pool `openai` atau endpoint native provider.
+
+## 📊 Pemakaian per Provider (v2.2)
+
+Tab **Pemakaian** di dashboard (dan `GET /admin/api/usage?range=today|24h|7d|30d&tz=<menit>`):
+
+- Ringkasan rentang: requests, token in/out, cache hit, error rate, rata-rata latency.
+- Grafik batang bertumpuk per jam/hari, satu warna tetap per provider (hover untuk rincian, ada juga versi tabel).
+- Tabel **per provider**: requests, porsi, token, cache, error, latency — klik baris untuk buka pool.
+- **Per model** (dipisah per provider, mis. `groq/llama-4` vs `openrouter/llama-4`) dan **per gateway key** (key mana memakai provider apa).
+- Ekspor CSV. Log request disimpan `LOG_RETENTION_DAYS` hari (default 30).
 
 ## ✨ Fitur
 
@@ -184,6 +195,7 @@ docker compose up -d --build
 | `DB_PATH` | `./data/zro-pool.db` | Lokasi file SQLite |
 | `TRUST_PROXY` | (kosong) | Set `1` kalau di belakang reverse proxy |
 | `LOG_LEVEL` | `info` | Log level pino |
+| `LOG_RETENTION_DAYS` | `30` | Lama `request_log` disimpan (dipakai grafik pemakaian) |
 
 Lihat [`.env.example`](.env.example) untuk contoh + komentar lengkap.
 
@@ -212,7 +224,7 @@ Suite e2e ini **spawn mock upstream sendiri** (`test/mock-upstream.js`, pure `no
 - **Ganti password default segera.** `admin`/`admin` hanya untuk setup pertama. Login dibatasi 5 percobaan gagal per IP (kunci 60 detik).
 - **Gateway key adalah rahasia** — perlakukan seperti password. Revoked/disable kapan saja dari dashboard.
 - **Selalu pakai HTTPS di produksi** (contoh Caddy disertakan, sertifikat otomatis). Jangan expose `3600` polos ke internet kalau bisa; set `TRUST_PROXY=1` di belakang proxy.
-- **Backup = salin file SQLite** di `DB_PATH` (default `./data/zro-pool.db`; volume `zro_data` di Docker). Request log di-prune otomatis 7 hari.
+- **Backup = salin file SQLite** di `DB_PATH` (default `./data/zro-pool.db`; volume `zro_data` di Docker). Request log di-prune otomatis setelah `LOG_RETENTION_DAYS` hari (default 30).
 - ⚠️ **PERINGATAN ToS:** penggunaan banyak akun / pooling key Zro **berpotensi melanggar Terms of Service** Zro. Risiko terburuk: **semua akun di-banned massal** sekaligus. Pakai dengan sadar dan tanggung jawab resikonya.
 - 📊 Semua **data usage per key** (total request, token input/output/cached, cache hit rate, jumlah error) kelihatan transparan di dashboard — berguna untuk memantau akun mana yang boros/mendekati batas.
 

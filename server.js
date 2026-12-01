@@ -6,6 +6,8 @@ import { pools } from './lib/pool.js';
 
 const PORT = Number(process.env.PORT || 3600);
 const LOG_LEVEL = process.env.LOG_LEVEL || 'info';
+// request_log retention (usage charts look back up to 30 days)
+const LOG_RETENTION_DAYS = Math.max(1, Number(process.env.LOG_RETENTION_DAYS) || 30);
 
 const app = Fastify({
   logger: { level: LOG_LEVEL },
@@ -24,10 +26,10 @@ app.get('/healthz', async () => ({ ok: true, uptime: process.uptime() }));
 registerAdminRoutes(app);
 registerProxyRoutes(app);
 
-// retention: request_log 7 days (every 10 min), sessions idle 24h (hourly)
+// retention: request_log LOG_RETENTION_DAYS (every 10 min), sessions idle 24h (hourly)
 setInterval(() => {
   try {
-    stmt.pruneLogs.run(Date.now() - 7 * 24 * 60 * 60 * 1000);
+    stmt.pruneLogs.run(Date.now() - LOG_RETENTION_DAYS * 24 * 60 * 60 * 1000);
   } catch { /* best effort */ }
 }, 10 * 60 * 1000).unref();
 

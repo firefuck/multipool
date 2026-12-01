@@ -36,6 +36,7 @@
       <div class="brand small">ZRO&nbsp;POOL</div>
       <nav id="nav" class="nav" aria-label="Navigasi dashboard">
         <button class="nav-btn" type="button" data-action="nav" data-section="ringkasan">Ringkasan</button>
+        <button class="nav-btn" type="button" data-action="nav" data-section="usage">Pemakaian</button>
         <button class="nav-btn" type="button" data-action="nav" data-section="pools">Pool</button>
         <button class="nav-btn" type="button" data-action="nav" data-section="gateway">Key Gateway</button>
         <button class="nav-btn" type="button" data-action="nav" data-section="api">API &amp; Endpoint</button>
@@ -98,6 +99,101 @@
         <div class="card">
           <div class="card-title">Model Teratas (24 jam)</div>
           <div id="top-models"></div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ===== Pemakaian per provider ===== -->
+    <section class="section" data-name="usage" hidden>
+      <div class="usage-toolbar">
+        <div class="seg" role="group" aria-label="Rentang waktu" id="usage-range">
+          <button type="button" class="seg-btn" data-action="usage-range" data-range="today">Hari ini</button>
+          <button type="button" class="seg-btn" data-action="usage-range" data-range="24h">24 jam</button>
+          <button type="button" class="seg-btn" data-action="usage-range" data-range="7d">7 hari</button>
+          <button type="button" class="seg-btn" data-action="usage-range" data-range="30d">30 hari</button>
+        </div>
+        <div class="seg" role="group" aria-label="Metrik grafik" id="usage-metric">
+          <button type="button" class="seg-btn" data-action="usage-metric" data-metric="requests">Requests</button>
+          <button type="button" class="seg-btn" data-action="usage-metric" data-metric="tokens">Token</button>
+        </div>
+        <span class="muted small" id="usage-period"></span>
+        <button class="btn small usage-csv" type="button" data-action="usage-csv">Ekspor CSV</button>
+      </div>
+
+      <div class="stat-grid">
+        <div class="card stat">
+          <div class="stat-label">Requests</div>
+          <div class="stat-value" id="u-req">–</div>
+          <div class="stat-sub" id="u-req-sub"></div>
+        </div>
+        <div class="card stat">
+          <div class="stat-label">Token (input + output)</div>
+          <div class="stat-value" id="u-tok">–</div>
+          <div class="stat-sub" id="u-tok-sub"></div>
+        </div>
+        <div class="card stat">
+          <div class="stat-label">Cache Hit Rate</div>
+          <div class="stat-value" id="u-cache">–</div>
+          <div class="stat-sub" id="u-cache-sub"></div>
+        </div>
+        <div class="card stat">
+          <div class="stat-label">Error Rate</div>
+          <div class="stat-value" id="u-err">–</div>
+          <div class="stat-sub" id="u-err-sub"></div>
+        </div>
+        <div class="card stat">
+          <div class="stat-label">Rata-rata Latency</div>
+          <div class="stat-value" id="u-lat">–</div>
+          <div class="stat-sub">per request</div>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-head">
+          <div class="card-title" id="u-chart-title">Pemakaian per Provider</div>
+          <div id="u-legend" class="legend" aria-label="Legenda provider"></div>
+        </div>
+        <div id="u-chart" class="u-chart"></div>
+        <details class="u-table-toggle">
+          <summary>Lihat data grafik sebagai tabel</summary>
+          <div class="table-scroll" id="u-chart-table"></div>
+        </details>
+      </div>
+
+      <div class="card">
+        <div class="card-title">Per Provider <span class="muted small">— klik baris untuk buka pool</span></div>
+        <div class="table-scroll">
+          <table class="tbl u-tbl">
+            <thead><tr>
+              <th>Provider</th><th class="num">Requests</th><th>Porsi</th><th class="num">Token In</th>
+              <th class="num">Token Out</th><th class="num">Cache</th><th class="num">Error</th><th class="num">Latency</th>
+            </tr></thead>
+            <tbody id="u-providers"></tbody>
+          </table>
+        </div>
+      </div>
+
+      <div class="grid-2 u-grid">
+        <div class="card">
+          <div class="card-head">
+            <div class="card-title">Per Model</div>
+            <select id="u-model-pool" class="scope-select small" aria-label="Filter provider"></select>
+          </div>
+          <div class="table-scroll">
+            <table class="tbl u-tbl">
+              <thead><tr><th>Model</th><th class="num">Requests</th><th class="num">Token</th><th class="num">Error</th></tr></thead>
+              <tbody id="u-models"></tbody>
+            </table>
+          </div>
+        </div>
+        <div class="card">
+          <div class="card-title">Per Gateway Key</div>
+          <div class="table-scroll">
+            <table class="tbl u-tbl">
+              <thead><tr><th>Key</th><th class="num">Requests</th><th>Provider dipakai</th></tr></thead>
+              <tbody id="u-gateways"></tbody>
+            </table>
+          </div>
         </div>
       </div>
     </section>
@@ -440,5 +536,6 @@
 </div>
 
 <div id="toasts" class="toasts" aria-live="polite"></div>
+<div id="u-tip" class="u-tip" role="tooltip" hidden></div>
 </body>
 </html>

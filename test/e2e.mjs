@@ -529,6 +529,58 @@ try {
     const st = (await api(`/admin/api/stats?pool_id=${ids.claude}`)).json;
     assert.ok(st.last24h.requests >= 5 && st.last24h.cached_tokens > 0, JSON.stringify(st.last24h));
   });
+
+  // ===================== ambiguity & usage =====================
+  await step('28. master key: model sama di 2 pool tanpa prefix → 400 + kandidat; prefix/pola memilih', async () => {
+    for (const slug of ['b2', 'b3']) {
+      const r = await api('/admin/api/pools', { method: 'POST', body: { slug, base_url: `http://127.0.0.1:${MOCK_PORT}/b/v1` } });
+      assert.equal(r.status, 200, r.text);
+      ids[slug] = r.json.id;
+      await api(`/admin/api/pools/${r.json.id}/keys`, { method: 'POST', body: { keys: `sk-${slug}-1` } });
+    }
+    const amb = await chat(gwKey, 'llama-4');
+    assert.equal(amb.status, 400, amb.text);
+    assert.equal(amb.json.error.code, 'ambiguous_model');
+    assert.deepEqual(amb.json.error.candidates, ['b2/llama-4', 'b3/llama-4']);
+    assert.match(amb.json.error.message, /b2\/llama-4, b3\/llama-4/);
+    const pick = await chat(gwKey, 'b3/llama-4');
+    assert.equal(pick.status, 200);
+    assert.equal(pick.headers.get('x-zro-pool'), 'b3');
+    assert.equal(pick.json.model, 'llama-4');
+    const unique = await chat(gwKey, 'glm-5.3');
+    assert.equal(unique.headers.get('x-zro-pool'), 'zro', 'model unik tetap auto-routing');
+    await api(`/admin/api/pools/${ids.b2}`, { method: 'PATCH', body: { model_patterns: 'llama-*' } });
+    const byPattern = await chat(gwKey, 'llama-4');
+    assert.equal(byPattern.headers.get('x-zro-pool'), 'b2', 'pola model memecah kebuntuan');
+    await api(`/admin/api/pools/${ids.b3}`, { method: 'PATCH', body: { model_patterns: 'llama-4' } });
+    assert.equal((await chat(gwKey, 'llama-4')).json.error.code, 'ambiguous_model', 'pola bentrok juga ambigu');
+    const scoped = await chat(gwB, 'llama-4');
+    assert.equal(scoped.status, 401, 'key pool b sudah terhapus di langkah 18');
+  });
+
+  await step('29. usage per provider: total, seri waktu, per model, per gateway key', async () => {
+    const tz = new Date().getTimezoneOffset();
+    const u = (await api(`/admin/api/usage?range=24h&tz=${tz}`)).json;
+    assert.equal(u.buckets.length, 24);
+    const claude = u.providers.find((p) => p.slug === 'claude');
+    assert.ok(claude.requests >= 5 && claude.cached_tokens > 0 && claude.api_format === 'anthropic', JSON.stringify(claude));
+    assert.equal(claude.series.requests.reduce((a, b) => a + b, 0), claude.requests);
+    assert.equal(claude.series.requests.length, 24);
+    assert.ok(u.providers.some((p) => p.deleted && p.requests > 0 && p.name === '(pool dihapus)'), 'pool terhapus tetap tercatat');
+    assert.equal(u.totals.requests, u.providers.reduce((a, p) => a + p.requests, 0));
+    const m = u.models.find((x) => x.slug === 'claude' && x.model === 'claude-uji-1');
+    assert.ok(m && m.requests > 0);
+    assert.ok(u.models.some((x) => x.slug === 'b3' && x.model === 'llama-4'), 'model sama dibedakan per provider');
+    const gw = u.gateway_keys.find((g) => g.name === 'e2e');
+    assert.equal(gw.scope, 'all');
+    assert.ok(gw.per_pool.length >= 4);
+    assert.equal(gw.requests, gw.per_pool.reduce((a, p) => a + p.requests, 0));
+    const week = (await api(`/admin/api/usage?range=7d&tz=${tz}`)).json;
+    assert.equal(week.buckets.length, 7);
+    assert.ok(week.totals.requests >= u.totals.requests);
+    assert.equal((await api('/admin/api/usage?range=today')).status, 200);
+    assert.equal((await api('/admin/api/usage?range=1y')).status, 400);
+  });
 } finally {
   for (const p of children) {
     p.kill('SIGTERM');
