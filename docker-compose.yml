@@ -1,5 +1,5 @@
 # =============================================================================
-# zro-pool — Zro API key pool gateway (zro.moonmath.ai)
+# multipool — gateway multi-provider API key pool
 #
 # Cara menjalankan di VPS:
 #   1) cp .env.example .env   lalu edit — WAJIB ganti ADMIN_PASSWORD!
@@ -7,25 +7,25 @@
 #   3) Dashboard: http://VPS-IP:3600/admin
 #      Login default: admin / admin  ->  GANTI SEGERA setelah login pertama!
 #
-# Database SQLite tersimpan di named volume `zro_data`
+# Database SQLite tersimpan di named volume `multipool_data`
 # (aman walau container di-rebuild / dihapus).
 # =============================================================================
 
 services:
-  zro-pool:
+  multipool:
     build: .
-    container_name: zro-pool
+    container_name: multipool
     ports:
       - "3600:3600"
     env_file:
       - .env
     # Pin DB_PATH ke named volume, meskipun .env berisi nilai default
-    # untuk lokal (./data/zro-pool.db) — env di sini menang atas env_file.
+    # untuk lokal (./data/multipool.db) — env di sini menang atas env_file.
     environment:
-      DB_PATH: /data/zro-pool.db
+      DB_PATH: /data/multipool.db
     volumes:
-      - zro_data:/data
+      - multipool_data:/data
     restart: unless-stopped
 
 volumes:
-  zro_data:
+  multipool_data:

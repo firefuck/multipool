@@ -1,0 +1,57 @@
+# =============================================================================
+# multipool — systemd unit (deploy tanpa Docker)
+#
+# Langkah install (jalankan sebagai root / sudo):
+#
+#   # 1) Build binary (di mesin mana pun dengan Rust >= 1.80), atau ambil dari image Docker:
+#   cargo build --release      # hasil: target/release/multipool
+#
+#   # 2) Pasang binary + folder kerja:
+#   install -m 755 target/release/multipool /usr/local/bin/multipool
+#   mkdir -p /opt/multipool && cp .env.example /opt/multipool/.env
+#
+#   # 3) Buat user khusus non-login + folder data:
+#   useradd --system --home /opt/multipool --shell /usr/sbin/nologin multipool
+#   mkdir -p /opt/multipool/data
+#   chown -R multipool:multipool /opt/multipool
+#
+#   # 4) File environment — WAJIB ganti ADMIN_PASSWORD!
+#   nano /opt/multipool/.env
+#   chown multipool:multipool /opt/multipool/.env && chmod 600 /opt/multipool/.env
+#
+#   # 5) Pasang unit ini lalu aktifkan:
+#   cp deploy/multipool.service /etc/systemd/system/multipool.service
+#   systemctl daemon-reload
+#   systemctl enable --now multipool
+#
+#   # 6) Cek status & log:
+#   systemctl status multipool
+#   journalctl -u multipool -f
+#
+# Pantau dari terminal server: MTP_URL=http://127.0.0.1:3600 MTP_TOKEN=mtpa_... multipool tui
+# Untuk HTTPS di depan service ini, lihat deploy/Caddyfile.
+# =============================================================================
+
+[Unit]
+Description=multipool - gateway multi-provider API key pool
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=multipool
+Group=multipool
+WorkingDirectory=/opt/multipool
+EnvironmentFile=/opt/multipool/.env
+ExecStart=/usr/local/bin/multipool
+Restart=always
+RestartSec=3
+
+# Hardening ringan
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectHome=true
+ProtectSystem=full
+
+[Install]
+WantedBy=multi-user.target

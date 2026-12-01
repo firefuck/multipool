@@ -1,5 +1,5 @@
-// zro-pool — mock upstream (test/mock-upstream.js)
-// Standalone node:http server mimicking the zro /v1 API for e2e tests.
+// multipool — mock upstream (test/mock-upstream.js)
+// Standalone node:http server mimicking OpenAI-compatible and native provider APIs for e2e tests.
 // Behavior is selected by substring of the Bearer key, per SPEC.md section
 // "Mock upstream". Node builtins only, ESM, no dependencies.
 
@@ -92,6 +92,7 @@ async function handleChat(req, res, raw, provider = 'root') {
   return sendJson(res, 200, {
     id: 'chatcmpl-mock',
     model: body.model ?? null, // echo so tests can check "slug/model" stripping
+    prompt_cache_key: body.prompt_cache_key ?? null,
     provider,
     choices: [{ message: { role: 'assistant', content } }],
     usage,
@@ -147,13 +148,24 @@ async function handleAnthropic(req, res, pathname, raw) {
   }
   for (const k of ['stream_options', 'n', 'max_completion_tokens', 'tool_choice_openai']) if (k in b) return anthErr(res, 400, `${k}: unexpected`);
 
+  // prompt caching: Anthropic allows at most 4 cache_control breakpoints
+  const marks = [];
+  (b.tools || []).forEach((t, i) => t.cache_control && marks.push(`tool${i}`));
+  const sysBlocks = Array.isArray(b.system) ? b.system : [];
+  sysBlocks.forEach((x, i) => x.cache_control && marks.push(`sys${i}`));
+  b.messages.forEach((m, i) => Array.isArray(m.content) && m.content.forEach((x) => x.cache_control && marks.push(`m${i}`)));
+  if (marks.length > 4) return anthErr(res, 400, 'A maximum of 4 blocks with cache_control may be provided');
+  const sysText = typeof b.system === 'string' ? b.system : sysBlocks.map((x) => x.text).join('');
+
   const last = b.messages[b.messages.length - 1];
   const hasToolResult = Array.isArray(last.content) && last.content.some((x) => x.type === 'tool_result');
   const wantsTool = Array.isArray(b.tools) && b.tools.length && /cuaca/.test(lastText(last.content)) && !hasToolResult;
   const usage = { input_tokens: 50, output_tokens: 10, cache_read_input_tokens: key.includes('warm') ? 40 : 0 };
+  if (key.includes('cw') && marks.length) usage.cache_creation_input_tokens = 30;
   const text = hasToolResult
     ? `hasil tool: ${lastText(last.content)}`
-    : `anthropic|${b.model}|sys=${b.system ?? ''}|n=${b.messages.length}|max=${b.max_tokens}|stop=${(b.stop_sequences || []).join(',')}|last=${lastText(last.content)}`;
+    : key.includes('cw') ? `cc=${marks.join(',')}`
+    : `anthropic|${b.model}|sys=${sysText}|n=${b.messages.length}|max=${b.max_tokens}|stop=${(b.stop_sequences || []).join(',')}|last=${lastText(last.content)}`;
   const tool = wantsTool ? { type: 'tool_use', id: 'toolu_mock1', name: b.tools[0].name, input: { kota: 'Jakarta' } } : null;
 
   if (!b.stream) {
@@ -257,6 +269,65 @@ function handleGeneric(req, res, pathname, search) {
   return sendJson(res, 404, { error: 'not found' });
 }
 
+// ---------------------------------------------------------------------------
+// Mock OAuth2 server + an upstream that only accepts its access tokens.
+//   POST /oauth/token        client_credentials | refresh_token | authorization_code (PKCE S256)
+//   GET  /oauth/authorize    "consents" instantly, 302 → redirect_uri?code&state
+//   POST /oauth/revoke-all   invalidates every issued access token (forces 401 → refresh)
+//   GET  /oauth/stats        counters for tests
+//   /oa/v1/chat/completions, /oa/v1/models  require Authorization: Bearer <valid access token>
+// ---------------------------------------------------------------------------
+import { createHash } from 'node:crypto';
+
+const oauth = { tokens: new Map(), codes: new Map(), seq: 0, grants: { client_credentials: 0, refresh_token: 0, authorization_code: 0 } };
+const CLIENT = { id: 'cid-mock', secret: 'csecret-mock' };
+const issue = (sub) => {
+  const t = `at-${++oauth.seq}-${sub}`;
+  oauth.tokens.set(t, { sub, exp: Date.now() + 3600_000 });
+  return t;
+};
+const fakeIdToken = (email) => `x.${Buffer.from(JSON.stringify({ email })).toString('base64url')}.y`;
+
+function handleOAuthToken(req, res, raw) {
+  const f = new URLSearchParams(raw.toString('utf8'));
+  if (f.get('client_id') !== CLIENT.id) return sendJson(res, 401, { error: 'invalid_client' });
+  const grant = f.get('grant_type');
+  if (grant === 'client_credentials') {
+    if (f.get('client_secret') !== CLIENT.secret) return sendJson(res, 401, { error: 'invalid_client' });
+    oauth.grants.client_credentials++;
+    return sendJson(res, 200, { access_token: issue('app'), token_type: 'Bearer', expires_in: 3600 });
+  }
+  if (grant === 'refresh_token') {
+    const rt = f.get('refresh_token') || '';
+    if (!rt.startsWith('rt-') || rt.includes('revoked')) return sendJson(res, 400, { error: 'invalid_grant', error_description: 'Token has been expired or revoked.' });
+    oauth.grants.refresh_token++;
+    return sendJson(res, 200, { access_token: issue(rt), token_type: 'Bearer', expires_in: 3600 });
+  }
+  if (grant === 'authorization_code') {
+    const c = oauth.codes.get(f.get('code'));
+    oauth.codes.delete(f.get('code'));
+    if (!c) return sendJson(res, 400, { error: 'invalid_grant', error_description: 'bad code' });
+    const challenge = createHash('sha256').update(f.get('code_verifier') || '').digest('base64url');
+    if (challenge !== c.challenge) return sendJson(res, 400, { error: 'invalid_grant', error_description: 'PKCE verifier mismatch' });
+    if (f.get('redirect_uri') !== c.redirect) return sendJson(res, 400, { error: 'invalid_grant', error_description: 'redirect_uri mismatch' });
+    oauth.grants.authorization_code++;
+    return sendJson(res, 200, { access_token: issue('user'), refresh_token: 'rt-from-code', expires_in: 3600, id_token: fakeIdToken('budi@example.com') });
+  }
+  return sendJson(res, 400, { error: 'unsupported_grant_type' });
+}
+
+function handleOAuthUpstream(req, res, pathname, raw) {
+  const auth = String(req.headers.authorization || '');
+  const t = oauth.tokens.get(auth.slice(7));
+  if (!auth.startsWith('Bearer ') || !t || t.exp < Date.now()) return sendJson(res, 401, { error: { message: 'invalid or expired access token' } });
+  if (req.method === 'GET' && pathname === '/v1/models') return sendJson(res, 200, { object: 'list', data: [{ id: 'vertex-uji' }] });
+  if (req.method === 'POST' && pathname === '/v1/chat/completions') {
+    const b = JSON.parse(raw.toString('utf8') || '{}');
+    return sendJson(res, 200, { id: 'x', model: b.model, choices: [{ message: { role: 'assistant', content: `oauth ok (${t.sub})` } }], usage: { prompt_tokens: 10, completion_tokens: 2 } });
+  }
+  return sendJson(res, 404, { error: 'not found' });
+}
+
 const server = http.createServer((req, res) => {
   const chunks = [];
   req.on('data', (c) => chunks.push(c));
@@ -265,6 +336,19 @@ const server = http.createServer((req, res) => {
     const raw = Buffer.concat(chunks);
     try {
       let { pathname, searchParams } = new URL(req.url, `http://127.0.0.1:${PORT}`);
+      if (pathname === '/oauth/token' && req.method === 'POST') return handleOAuthToken(req, res, raw);
+      if (pathname === '/oauth/authorize') {
+        const code = `code-${++oauth.seq}`;
+        oauth.codes.set(code, { challenge: searchParams.get('code_challenge'), redirect: searchParams.get('redirect_uri') });
+        const to = new URL(searchParams.get('redirect_uri'));
+        to.searchParams.set('code', code);
+        to.searchParams.set('state', searchParams.get('state'));
+        res.writeHead(302, { Location: to.toString() });
+        return res.end();
+      }
+      if (pathname === '/oauth/revoke-all') { oauth.tokens.clear(); return sendJson(res, 200, { ok: true }); }
+      if (pathname === '/oauth/stats') return sendJson(res, 200, { grants: oauth.grants, live_tokens: oauth.tokens.size });
+      if (pathname.startsWith('/oa/')) return handleOAuthUpstream(req, res, pathname.slice(3), raw);
       if (pathname.startsWith('/anth/')) return await handleAnthropic(req, res, pathname.slice(5), raw);
       if (pathname.startsWith('/gem/')) return await handleGemini(req, res, pathname.slice(4), raw, searchParams);
       if (pathname.startsWith('/ctx/')) return handleGeneric(req, res, pathname.slice(4), searchParams);

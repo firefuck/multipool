@@ -1,12 +1,14 @@
-# Zro Pool — Specification (kontrak internal)
+# multipool — Specification (kontrak internal)
 
-Gateway proxy multi-pool: banyak provider OpenAI-compatible (Zro, OpenRouter, Groq, ...), tiap pool punya key upstream sendiri. Satu service Node.js (ESM, tanpa build step).
+Gateway proxy multi-pool: banyak provider OpenAI-compatible (Zro, OpenRouter, Groq, ...), tiap pool punya key upstream sendiri. Satu binary Rust (v3; v2.x = Node.js — perilaku & skema identik).
 Bahasa UI dashboard: **Indonesia**. Komentar kode: Inggris ringkas.
 
 ## Stack & runtime
-- Node.js >= 20 (di mesin dev: v24). ESM (`"type":"module"`).
-- Dependencies HANYA: `fastify`, `better-sqlite3`. Mock upstream & e2e test: **node builtins saja** (http, child_process, assert). Dashboard: **zero dependency** (vanilla HTML/CSS/JS, tanpa CDN).
-- Storage: SQLite di `DB_PATH` (default `./data/zro-pool.db`).
+- Rust (edition 2021): axum 0.7, tokio, reqwest (rustls), rusqlite (SQLite bundled, WAL + `synchronous=NORMAL`), rust-embed (dashboard di dalam binary), crossterm (TUI).
+- Modul: `src/db.rs` (skema & migrasi), `auth.rs` (scrypt N=16384 r=8 p=1 64B — kompatibel hash Node, sesi HMAC, token admin), `pool.rs` (KeyPool; lease dilepas otomatis saat drop), `adapters.rs` (format & terjemahan), `proxy.rs`, `oauth.rs`, `admin.rs`, `logbus.rs`, `tui.rs`, `main.rs`.
+- Subcommand: `multipool` (server), `multipool tui`, `multipool healthcheck`, `--version`, `--help`.
+- Mock upstream & e2e test: **node builtins saja** (http, child_process, assert). Dashboard: **zero dependency** (vanilla HTML/CSS/JS, tanpa CDN).
+- Storage: SQLite di `DB_PATH` (default `./data/multipool.db`).
 
 ## Environment variables
 | Var | Default | Keterangan |
@@ -14,11 +16,12 @@ Bahasa UI dashboard: **Indonesia**. Komentar kode: Inggris ringkas.
 | PORT | 3600 | Port HTTP |
 | ADMIN_USER | admin | Username dashboard |
 | ADMIN_PASSWORD | admin | Password awal (di-seed kalau settings kosong) |
-| ZRO_BASE_URL | https://zro.moonmath.ai | Base URL pool pertama (`zro`), hanya saat seed awal. Tanpa path versi → `/v1` ditambahkan |
-| DB_PATH | ./data/zro-pool.db | Lokasi file SQLite |
+| ZRO_BASE_URL | (kosong) | Opsional: seed pool `zro` saat database kosong. Tanpa path versi → `/v1` ditambahkan |
+| DB_PATH | ./data/multipool.db | Lokasi file SQLite |
 | TRUST_PROXY | (kosong) | Set `1` kalau di belakang reverse proxy |
 | LOG_LEVEL | info | Log level pino |
 | LOG_RETENTION_DAYS | 30 | Retensi request_log (hari) |
+| PUBLIC_URL | (otomatis) | URL publik untuk redirect URI OAuth |
 
 ## Semantik inti
 - **Pool** (tabel `pools`): `slug` (`^[a-z0-9][a-z0-9_-]{0,39}$`, bukan `v1/admin/api/healthz`), `name`, `base_url` (termasuk path versi, mis. `https://openrouter.ai/api/v1`; target = base_url + bagian path setelah `/v1`), `api_format` (`openai` | `anthropic` | `gemini` | `generic`), `auth_style` (`bearer` | `header` | `query`) + `auth_name` (nama header / query param; default per format: anthropic `header x-api-key`, gemini `header x-goog-api-key`, lainnya `bearer`), `enabled`, `routing_mode`, `queue_timeout_ms`, `failback`, `model_patterns` (glob `*`/`?`, per baris/koma, case-insensitive), cache daftar model. Semua setting routing di bawah berlaku **per pool**. Key upstream, sesi affinity (hash termasuk pool id), dan `request_log` terikat ke pool (`pool_id`).
@@ -30,7 +33,7 @@ Bahasa UI dashboard: **Indonesia**. Komentar kode: Inggris ringkas.
 - **Failover triggers** dari upstream: HTTP 429 (cooldown = `Retry-After` detik atau 60s), 409 & 402 (cooldown 300s), 401/403 (status = dead, hanya bisa di-revive manual), 5xx/network error (cooldown 15s). Semua → langsung coba key berikutnya (maks percobaan = jumlah key aktif).
 - **Concurrency per key**: `concurrency_limit` 1–100, default 5. Kalau SEMUA key penuh → request **antre FIFO maksimal `queue_timeout_ms`** (default 30000) → lewat itu ditolak 429 JSON.
 - **Streaming**: SSE di-passthrough byte-per-byte; inflight dilepas & usage dicatat saat stream selesai (scan best-effort field `usage` di chunk SSE).
-- Gateway key format: `zrp_` + 48 hex. Disimpan plaintext (perlu ditampilkan lagi di dashboard).
+- Gateway key format: `mtp_` + 48 hex (key lama `mtp_` tetap diterima). Disimpan plaintext (perlu ditampilkan lagi di dashboard).
 - Retensi `request_log`: `LOG_RETENTION_DAYS` hari, default 30 (prune tiap 10 menit).
 
 ## Endpoint client (OpenAI-compatible)
@@ -41,9 +44,9 @@ Bahasa UI dashboard: **Indonesia**. Komentar kode: Inggris ringkas.
   3. `/v1` + master key (`pool_id` NULL): `GET /v1/models` → gabungan semua pool aktif `{id:"slug/model", owned_by:slug}`; selain itu dari `model` di body: prefix `slug/` → `model_patterns` (tepat 1 pool cocok; >1 = ambigu) → daftar model pool (semua daftar basi di-refresh dulu; tepat 1 pool = pakai, >1 = ambigu) → pool default (`settings.default_pool_id`) → 400. Ambigu → 400 `{error:{message, type:"invalid_request_error", code:"ambiguous_model", candidates:["slug/model", ...]}}`.
 - Kalau `model` diawali `slug/` milik pool terpilih, prefix dibuang dan body di-serialize ulang; selain itu body diteruskan **byte-identik** (penting untuk prefix cache).
 - Pool nonaktif → 503 `pool_disabled`; pool tanpa key aktif → 503 `no_upstream_key`.
-- Header response `x-zro-pool: {slug}`.
+- Header response `x-multipool: {slug}`.
 - `GET /healthz` → `{ok:true, uptime}` (tanpa auth).
-- Auth: `Authorization: Bearer zrp_...` (atau `x-api-key: zrp_...`), cek enabled.
+- Auth: `Authorization: Bearer mtp_...` (atau `x-api-key: mtp_...`), cek enabled.
 - Error JSON client: 401 key invalid; 403 beda pool; 429 `{error:{message, type:"rate_limit_error"}}` (antrean timeout); 502 semua upstream gagal.
 
 ## Format API (lib/adapters.js)
@@ -56,11 +59,11 @@ Bahasa UI dashboard: **Indonesia**. Komentar kode: Inggris ringkas.
 - Gateway key diterima dari `Authorization: Bearer`, `x-api-key`, `x-goog-api-key`, atau query `key`/`api_key`; query gateway key dibuang sebelum ke upstream.
 
 ## Admin API (semua JSON)
-Auth: cookie `zrp_admin` (dashboard) **atau** `Authorization: Bearer zra_...` (token admin). Kecuali `login`/`logout`, semua butuh salah satunya (401 kalau tidak). Gateway key `zrp_` tidak berlaku di sini.
+Auth: cookie `mtp_admin` (dashboard) **atau** `Authorization: Bearer mtpa_...` (token admin). Kecuali `login`/`logout`, semua butuh salah satunya (401 kalau tidak). Gateway key `mtp_` tidak berlaku di sini.
 
 - `POST /admin/api/login` `{user, password}` → 200 + Set-Cookie; salah → 401. Rate limit 5 gagal per IP → kunci 60s (429).
 - `POST /admin/api/logout`, `GET /admin/api/session` → `{user}`, `POST /admin/api/password` `{old_password, new_password}` (min 4).
-- Token admin: `GET /admin/api/tokens` → `{tokens:[{id, token_hint, name, last_used_at, created_at}]}` (token hanya disimpan sebagai sha256); `POST /admin/api/tokens` `{name}` → `{id, token}` (`zra_`+48hex, tampil sekali); `DELETE /admin/api/tokens/:id`.
+- Token admin: `GET /admin/api/tokens` → `{tokens:[{id, token_hint, name, last_used_at, created_at}]}` (token hanya disimpan sebagai sha256); `POST /admin/api/tokens` `{name}` → `{id, token}` (`mtpa_`+48hex, tampil sekali; token lama `mtpa_` tetap diterima); `DELETE /admin/api/tokens/:id`.
 - Pool:
   - `GET /admin/api/pools` → `{pools:[{id, slug, name, base_url, api_format, auth_style, auth_name, supports_models, enabled, routing_mode, queue_timeout_ms, failback, model_patterns, models, models_cached_at, is_default, created_at, live, last24h, cache_hit_rate_24h}]}`
   - `POST /admin/api/pools` `{slug, base_url, name?, api_format?, auth_style?, auth_name?, routing_mode?, queue_timeout_ms?, failback?, model_patterns?, enabled?}` → `{id, slug}` (pool pertama otomatis jadi default; ganti `api_format` tanpa `auth_style` → auth default format itu)
@@ -87,6 +90,17 @@ Auth: cookie `zrp_admin` (dashboard) **atau** `Authorization: Bearer zra_...` (t
 }
 ```
 
+## v2.3 — cache, log live, OAuth
+- **Pool**: `auto_cache` (bool, default true; anthropic: sisipkan `cache_control: {type:"ephemeral"}` pada tool terakhir, blok system terakhir, blok terakhir turn terakhir, dan blok terakhir user turn sebelumnya — maks 4), `cache_key` (bool, default false; openai: set `prompt_cache_key = "mtp-" + 32 hex hash kepala percakapan` pada `/chat/completions` & `/responses` bila klien tidak mengirimnya), `sticky_wait_ms` (0–30000, default 2000; affinity: key yang dipin & sehat tapi penuh ditunggu sampai batas ini sebelum memilih key lain).
+- Antrean: menunggu notifikasi atau timeout tanpa melempar error; batas akhir tetap `queue_timeout_ms`.
+- `request_log.cache_write_tokens` (Anthropic `cache_creation_input_tokens`). Usage: `cache_write_tokens`, `uncached_input_tokens`, `series.input` & `series.cached` per bucket.
+- **Log**: `GET /admin/api/logs?limit=1..500&pool_id=&errors=1&before=<id>` → `{logs:[{id, ts, pool_id, pool_slug, gw_key_id, gw_name, key_id, key, model, status, upstream_status, input_tokens, output_tokens, cached_tokens, cache_write_tokens, duration_ms, error}]}` (terbaru dulu). `GET /admin/api/logs/stream?pool_id=&errors=1` → SSE: `event: hello`, lalu `event: log` + `id:` + `data:` (bentuk sama + `method`, `path`, `stream`), komentar ping tiap 15 dtk.
+- **OAuth**: tabel `oauth_clients {name, preset: google|microsoft|custom, grant_type: authorization_code|client_credentials|refresh_token, auth_url, token_url, client_id, client_secret, scopes, extra_params}`; kolom `upstream_keys.oauth_client_id, oauth_refresh_token, oauth_access_token, oauth_expires_at, oauth_subject` (key OAuth: `key` = placeholder unik `oauth:<client>:<hex>`).
+  - Access token dibuat ulang bila tersisa < 60 dtk (satu refresh per key sekaligus). Upstream 401/403 pada key OAuth → paksa refresh sekali dalam request itu lalu ulang; refresh ditolak (`invalid_grant`/`invalid_client`/401) → key `dead`.
+  - `GET /admin/api/oauth/presets` · `GET|POST /admin/api/oauth/clients` (secret tidak pernah dikembalikan; `client_secret_set`, `client_secret_hint`) · `PATCH|DELETE /admin/api/oauth/clients/:id` (DELETE ditolak 400 bila masih ada akun) · `POST /admin/api/oauth/clients/:id/connect {pool_id, label?, refresh_token?}` · `POST /admin/api/oauth/clients/:id/authorize {pool_id, label?}` → `{url, redirect_uri}` (PKCE S256, state acak sekali pakai, 10 menit) · `GET /admin/oauth/callback?code&state` (HTML, `postMessage({type:'mtp-oauth', ok})` ke opener) · `GET /admin/api/oauth/accounts` · `POST /admin/api/keys/:id/oauth/refresh`.
+  - Redirect URI = `PUBLIC_URL` atau `{protocol}://{host}` request + `/admin/oauth/callback`.
+- **TUI** `multipool tui`: `MTP_URL`, `MTP_TOKEN` (mtpa_; fallback `ZRP_*`), `--pool`, `--errors`, `--history`, `--plain`.
+
 ## Migrasi dari v1
 Database v2.0 → v2.1: kolom `api_format` (default `openai`) & `auth_name` ditambah; `auth_style = 'x-api-key'` → `header` + `x-api-key`.
 
@@ -107,10 +121,10 @@ Database v1 (tanpa kolom `pool_id`) dimigrasi otomatis saat start: kolom ditamba
 - `GET /v1/models` → `{"object":"list","data":[{"id":"glm-5.3"},{"id":"glm-5.3-air"}]}`
 
 ## E2E test (`test/e2e.mjs`) — node builtins ONLY
-Spawn `node test/mock-upstream.js` (MOCK_PORT=3701) + `node server.js` (PORT=3601, ZRO_BASE_URL=http://127.0.0.1:3701, DB_PATH=./data/test-e2e.db — hapus dulu file db lama, ADMIN_PASSWORD=admin), jalankan skenario, kill children di akhir (exit code 0 = semua pass):
+Spawn `node test/mock-upstream.js` (MOCK_PORT=3701) + binary `E2E_SERVER` (default `./target/release/multipool`; PORT=3601, ZRO_BASE_URL=http://127.0.0.1:3701, DB_PATH=./data/test-e2e.db — hapus dulu file db lama, ADMIN_PASSWORD=admin), jalankan skenario, kill children di akhir (exit code 0 = semua pass):
 1. Login salah → 401; `admin/admin` → 200 + cookie
 2. Bulk add 5 key mock: `sk-normal-aaa`, `sk-normal-bbb`, `sk-ratelimit-ccc`, `sk-unauth-ddd`, `sk-warm-eee` → added 5
-3. Create gateway key → mulai `zrp_`
+3. Create gateway key → mulai `mtp_`
 4. 8x POST /v1/chat/completions non-stream → semua 200; tidak pernah konten dari key `unauth`/`ratelimit`
 5. GET /admin/api/keys: key unauth status `dead`; ratelimit pernah cooldown; distribution: normal-aaa & normal-bbb keduanya dapat request
 6. 1x stream (curl-style fetch, baca sampai `[DONE]`) → dapet SSE + setelah itu stats last24h.requests bertambah & token tercatat
@@ -118,9 +132,3 @@ Spawn `node test/mock-upstream.js` (MOCK_PORT=3701) + `node server.js` (PORT=360
 8. PATCH settings routing_mode → `round_robin` lalu balik `affinity` → ok
 9. POST /admin/api/password (admin→baru123) → password lama gagal login, baru sukses; kembalikan ke admin
 10. GET /healthz → 200
-
-## Kepemilikan file (jangan sentuh milik orang lain!)
-- Backend (ditulis pemilik proyek): `server.js`, `lib/*.js`, `routes/*.js`, `package.json`, `.gitignore`
-- Subagent A: `public/index.html`, `public/app.js`, `public/style.css`
-- Subagent B: `test/mock-upstream.js`, `test/e2e.mjs`
-- Subagent C: `Dockerfile`, `.dockerignore`, `docker-compose.yml`, `.env.example`, `README.md`, `deploy/zro-pool.service`, `deploy/Caddyfile`

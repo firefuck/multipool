@@ -1,18 +1,14 @@
 {
-  "name": "zro-pool",
-  "version": "2.2.0",
-  "description": "Multi-pool API key gateway: many OpenAI-compatible providers, each with its own key pool, one dashboard + REST API",
+  "name": "multipool-tests",
+  "private": true,
+  "description": "End-to-end tests and mock upstream for the multipool gateway (Rust). Node builtins only.",
   "type": "module",
-  "engines": { "node": ">=20" },
-  "main": "server.js",
-  "scripts": {
-    "start": "node server.js",
-    "mock": "node test/mock-upstream.js",
-    "test": "node test/e2e.mjs"
+  "engines": {
+    "node": ">=20"
   },
-  "dependencies": {
-    "fastify": "^5.2.1",
-    "better-sqlite3": "^12.2.0"
+  "scripts": {
+    "test": "cargo build --release && node test/e2e.mjs",
+    "mock": "node test/mock-upstream.js"
   },
   "license": "MIT"
 }

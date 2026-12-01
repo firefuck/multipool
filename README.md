@@ -1,12 +1,41 @@
-# zro-pool — Zro API Key Pool Gateway
+# multipool — Gateway API Key Multi-Provider
 
-**zro-pool** menggabungkan banyak API key [zro.moonmath.ai](https://zro.moonmath.ai) (misal 20 key) menjadi **satu endpoint OpenAI-compatible** yang dipanggil dengan **satu gateway key** (`zrp_...`). Semua key upstream dirotasi, dijaga dari rate limit, dan dipantau lewat **dashboard admin** berbahasa Indonesia. Tersedia **3 mode routing** — `affinity` (default), `no_rotate`, dan `round_robin` — dan default-nya adalah *affinity* karena **prompt cache di Zro bersifat per-akun**: sesi yang menempel konsisten ke satu key akan mendapat cache hit jauh lebih tinggi (lebih murah & cepat) dibanding pindah-pindah key yang selalu cache-miss.
+**multipool** menggabungkan banyak API key dari banyak provider (Zro, OpenRouter, Groq, Anthropic, Gemini, Context.dev, dan API lain) ke dalam **pool per provider**, lalu menyajikannya lewat **satu endpoint OpenAI-compatible** dengan **gateway key** (`mtp_...`) — satu key per provider, atau satu **master key** untuk semua provider. Key upstream dirotasi, dijaga dari rate limit, dipantau lewat **dashboard admin** berbahasa Indonesia, dan bisa dikelola lewat **REST API**. Default routing-nya *Cache-Affinity* karena **prompt cache umumnya per akun**: sesi yang menempel ke satu key mendapat cache hit jauh lebih tinggi (lebih murah & cepat).
 
-> ⚠️ **Peringatan penting:** pooling / multi-akun key berpotensi melanggar Terms of Service Zro. Lihat bagian [Keamanan & Catatan](#-keamanan--catatan).
+> ⚠️ **Peringatan penting:** pooling / multi-akun key berpotensi melanggar Terms of Service provider. Lihat bagian [Keamanan & Catatan](#-keamanan--catatan).
+
+## 🦀 v3 — Rust
+
+Sejak v3, multipool adalah **satu binary Rust** (axum + tokio + SQLite bawaan). Dashboard, database, dan TUI ada di dalam binary itu — tidak perlu Node.js, `node_modules`, atau compiler di server.
+
+| | Node (v2.3) | Rust (v3) |
+|---|---|---|
+| Deploy | Node 20 + `npm install` (better-sqlite3 native) | satu file ~10 MB |
+| Memori (diam / beban) | ±80 / 185 MB | ±9 / 19 MB |
+| Throughput (mock lokal, 50 klien) | ±1.900 req/s | ±3.600 req/s |
+| Latensi p50 / p99 (mock lokal) | 24 / 61 ms | 13 / 31 ms |
+
+Angka dari pengukuran kasar di satu mesin 4 core dengan upstream tiruan — di produksi latensi didominasi provider. Perilaku, API, dan format database **identik** dengan v2.3: test e2e yang sama (37 skenario) lulus, dan file database dari versi Node langsung bisa dipakai (password, key, statistik ikut).
+
+## 🔁 Upgrade dari zro-pool
+
+Nama proyek berubah dari *zro-pool* menjadi **multipool**. Yang lama tetap jalan:
+
+- Gateway key `zrp_...` dan token admin `zra_...` lama tetap diterima; key baru berprefix **`mtp_`** dan **`mtpa_`**.
+- Tanpa `DB_PATH`, file lama `./data/zro-pool.db` tetap dipakai kalau ada.
+- Header response sekarang `x-multipool`; TUI membaca `MTP_URL` / `MTP_TOKEN` (fallback `ZRP_*`).
+- Login dashboard perlu diulang sekali (nama cookie berubah).
+- **Docker:** service & volume berganti nama (`multipool`, `multipool_data`). Salin data lama sebelum `docker compose up`:
+  ```bash
+  docker compose down   # dengan compose lama
+  docker volume create multipool_data
+  docker run --rm -v zro_data:/from -v multipool_data:/to alpine sh -c 'cp -a /from/. /to/ && mv /to/zro-pool.db /to/multipool.db 2>/dev/null; mv /to/zro-pool.db-wal /to/multipool.db-wal 2>/dev/null; mv /to/zro-pool.db-shm /to/multipool.db-shm 2>/dev/null; true'
+  ```
+- **systemd:** unit sekarang `deploy/multipool.service` (user & folder `multipool`).
 
 ## 🧩 Multi-Pool (v2)
 
-Sejak v2, satu instance zro-pool bisa menampung **banyak pool sekaligus** (mis. 10 pool: Zro, OpenRouter, Groq, DeepSeek, Gemini, ...), semuanya diatur dari **satu dashboard**. Tiap pool punya **base URL, format API, key upstream, routing mode, antrean, dan statistik sendiri**.
+Satu instance multipool bisa menampung **banyak pool sekaligus** (mis. 10 pool: Zro, OpenRouter, Groq, DeepSeek, Gemini, ...), semuanya diatur dari **satu dashboard**. Tiap pool punya **base URL, format API, key upstream, routing mode, antrean, dan statistik sendiri**.
 
 | Endpoint | Siapa | Masuk ke pool |
 |---|---|---|
@@ -16,22 +45,22 @@ Sejak v2, satu instance zro-pool bisa menampung **banyak pool sekaligus** (mis. 
 
 - `GET /v1/models` dengan master key → gabungan semua pool, id berformat `slug/model` (langsung bisa dipakai), `owned_by` = slug pool.
 - **Model sama di beberapa provider:** tanpa prefix → **ditolak 400** (`code: "ambiguous_model"`) dengan daftar pilihan, mis. `groq/llama-4, openrouter/llama-4`. Pakai prefix, atau isi **pola model** di satu pool untuk menjadikannya pilihan default model itu.
-- Response sukses membawa header `x-zro-pool: {slug}` supaya kelihatan pool mana yang melayani.
-- **REST API admin** (`/admin/api/*`) bisa dipakai tanpa dashboard pakai **token admin** `zra_...` (`Authorization: Bearer zra_...`), dibuat di tab **API & Endpoint**. Daftar endpoint lengkap ada di [SPEC.md](SPEC.md) dan di dashboard.
+- Response sukses membawa header `x-multipool: {slug}` supaya kelihatan pool mana yang melayani.
+- **REST API admin** (`/admin/api/*`) bisa dipakai tanpa dashboard pakai **token admin** `mtpa_...` (`Authorization: Bearer mtpa_...`), dibuat di tab **API & Endpoint**. Daftar endpoint lengkap ada di [SPEC.md](SPEC.md) dan di dashboard.
 - Upgrade dari v1 otomatis: data lama jadi pool `zro` (id 1), gateway key lama tetap khusus pool itu.
 
 ```bash
 # buat pool OpenRouter lewat REST API
-curl http://localhost:3600/admin/api/pools -H "Authorization: Bearer zra_..." \
+curl http://localhost:3600/admin/api/pools -H "Authorization: Bearer mtpa_..." \
   -H "Content-Type: application/json" \
   -d '{"slug":"openrouter","name":"OpenRouter","base_url":"https://openrouter.ai/api/v1"}'
 
 # tambah key ke pool tsb (id dari response di atas)
-curl http://localhost:3600/admin/api/pools/2/keys -H "Authorization: Bearer zra_..." \
+curl http://localhost:3600/admin/api/pools/2/keys -H "Authorization: Bearer mtpa_..." \
   -H "Content-Type: application/json" -d '{"keys":"sk-or-1\nsk-or-2"}'
 
 # pakai: master key + prefix slug
-curl http://localhost:3600/v1/chat/completions -H "Authorization: Bearer zrp_MASTER" \
+curl http://localhost:3600/v1/chat/completions -H "Authorization: Bearer mtp_MASTER" \
   -H "Content-Type: application/json" \
   -d '{"model":"openrouter/openai/gpt-4o-mini","messages":[{"role":"user","content":"halo"}]}'
 ```
@@ -49,17 +78,17 @@ Tiap pool punya **format API** sendiri:
 
 **Auth key upstream** per pool (`auth_style` + `auth_name`): `bearer` (`Authorization: Bearer`), `header` (header custom, mis. `x-api-key`, `x-goog-api-key`), atau `query` (mis. `?key=`). Kalau tidak diisi, dipilih otomatis sesuai format.
 
-Klien juga boleh mengirim gateway key dengan cara native SDK: `x-api-key: zrp_...` (SDK Anthropic), `x-goog-api-key: zrp_...` atau `?key=zrp_...` (SDK Gemini). Gateway key tidak pernah diteruskan ke upstream.
+Klien juga boleh mengirim gateway key dengan cara native SDK: `x-api-key: mtp_...` (SDK Anthropic), `x-goog-api-key: mtp_...` atau `?key=mtp_...` (SDK Gemini). Gateway key tidak pernah diteruskan ke upstream.
 
 ```bash
 # satu klien OpenAI, tiga provider berbeda (master key)
-curl http://localhost:3600/v1/chat/completions -H "Authorization: Bearer zrp_MASTER" -H "Content-Type: application/json" \
+curl http://localhost:3600/v1/chat/completions -H "Authorization: Bearer mtp_MASTER" -H "Content-Type: application/json" \
   -d '{"model":"claude/claude-sonnet-4-5","messages":[{"role":"user","content":"halo"}]}'
-curl http://localhost:3600/v1/chat/completions -H "Authorization: Bearer zrp_MASTER" -H "Content-Type: application/json" \
+curl http://localhost:3600/v1/chat/completions -H "Authorization: Bearer mtp_MASTER" -H "Content-Type: application/json" \
   -d '{"model":"gemini/gemini-2.5-flash","stream":true,"messages":[{"role":"user","content":"halo"}]}'
 
 # pool generic (Context.dev)
-curl "http://localhost:3600/p/context/v1/scrape?url=https://example.com" -H "Authorization: Bearer zrp_MASTER"
+curl "http://localhost:3600/p/context/v1/scrape?url=https://example.com" -H "Authorization: Bearer mtp_MASTER"
 ```
 
 Fitur yang **tidak** diterjemahkan: `n > 1` untuk Anthropic, `logprobs`, audio, dan endpoint selain chat (`/embeddings`, `/images`, ...) — untuk itu pakai pool `openai` atau endpoint native provider.
@@ -74,6 +103,49 @@ Tab **Pemakaian** di dashboard (dan `GET /admin/api/usage?range=today|24h|7d|30d
 - **Per model** (dipisah per provider, mis. `groq/llama-4` vs `openrouter/llama-4`) dan **per gateway key** (key mana memakai provider apa).
 - Ekspor CSV. Log request disimpan `LOG_RETENTION_DAYS` hari (default 30).
 
+## 🗂️ Dashboard (v2.3)
+
+Tab di atas: **Dashboard** · **Provider** · **Usage** · **Terminal** · **OAuth** · **Setting**.
+
+- **Provider** — daftar provider di sidebar kiri (di HP jadi dropdown), detail di kanan dengan sub-tab *Ringkasan · Key & Akun · Model · Pengaturan*. Form tambah provider / tambah key / OAuth dibuka di **drawer** samping, jadi daftar tidak hilang dari layar.
+- **Usage** — pemakaian per provider, plus **rasio cache**: tren cache hit per provider, pembagian token *dibaca dari cache / ditulis ke cache / tanpa cache*, cache hit per model & per gateway key, dan **saran** otomatis dari pengaturan tiap provider.
+- **Terminal** — log request live di browser (SSE) + perintah siap-salin untuk TUI.
+- **OAuth** — OAuth client & akun yang terhubung (lihat di bawah).
+- **Setting** — sub-tab *Umum · Gateway Key · API & Token*.
+
+## ⚡ Optimasi Cache Hit (v2.3)
+
+| Fitur | Berlaku untuk | Default | Efek |
+|---|---|---|---|
+| **Auto prompt caching** | pool `anthropic` | nyala | Menaruh `cache_control` di tools, system, turn terakhir & user sebelumnya (maks 4). Tanpa ini Anthropic **tidak meng-cache** request yang datang lewat format OpenAI. |
+| **Sticky wait** | mode Cache-Affinity | 2 detik | Kalau key yang dipin sedang penuh (bukan error), tunggu sebentar daripada pindah akun — cache per akun tidak hilang. |
+| **`prompt_cache_key`** | pool `openai` | mati | Kirim kunci stabil per percakapan supaya provider mengarahkan ke mesin cache yang sama. Nyalakan hanya kalau provider mendukung. |
+| **Cache write** | semua | — | Token yang *ditulis* ke cache (Anthropic `cache_creation_input_tokens`) dicatat terpisah dari yang *dibaca*. |
+
+Diatur per provider di *Provider → Pengaturan → Optimasi cache*, atau `PATCH /admin/api/pools/:id {auto_cache, cache_key, sticky_wait_ms}`.
+
+## 🖥️ Terminal & TUI (v2.3)
+
+```bash
+# buat token admin (Setting → API & Token, atau tombol "Buat token TUI" di tab Terminal)
+MTP_URL=https://pool.example.com MTP_TOKEN=mtpa_... multipool tui
+docker compose exec -e MTP_URL=http://127.0.0.1:3600 -e MTP_TOKEN=mtpa_... multipool multipool tui
+multipool tui --plain --errors | tee error.log           # mode baris, untuk grep / file
+curl -N https://pool.example.com/admin/api/logs/stream -H "Authorization: Bearer mtpa_..."
+```
+
+TUI (subcommand `multipool tui`, ikut di binary yang sama) menampilkan tabel provider (key aktif/cooldown/dead, inflight/antre, request & error 24 jam, cache, token) dan log live. Tombol: `q` keluar · `p` ganti provider · `e` error saja · `spasi` jeda · `c` bersihkan · `↑↓ PgUp PgDn` gulir · `r` sambung ulang.
+
+## 🔐 OAuth Upstream (v2.3)
+
+Untuk API yang **resmi** menerima token OAuth2 — mis. **Google Vertex AI / Gemini API** (akun Google) dan **Azure OpenAI** (Microsoft Entra ID). Di tab **OAuth**: buat client (preset Google / Microsoft Entra / Custom), lalu **Hubungkan akun** ke sebuah provider:
+
+- **Login browser (authorization code + PKCE)** — jendela login provider terbuka, akun otomatis masuk. Daftarkan *Redirect URI* yang tampil di dashboard (`https://domain-anda/admin/oauth/callback`; set `PUBLIC_URL` kalau di belakang proxy).
+- **Client credentials** — akun aplikasi / service principal, tanpa browser.
+- **Refresh token** — tempel manual.
+
+Gateway menyimpan refresh token, membuat access token sebelum kedaluwarsa, dan sekali lagi bila upstream membalas 401. Akun OAuth ikut rotasi, failover, affinity, dan statistik seperti API key biasa. Tidak ada preset yang meminjam client ID aplikasi lain untuk memakai kuota langganan konsumen.
+
 ## ✨ Fitur
 
 - 🔄 **Rotasi & failover otomatis** — key kena 429/409/402/5xx langsung di-cooldown dan request dicoba ke key berikutnya; 401/403 menandai key `dead` (revive manual dari dashboard).
@@ -84,16 +156,16 @@ Tab **Pemakaian** di dashboard (dan `GET /admin/api/usage?range=today|24h|7d|30d
 - 📊 **Dashboard** `/admin` — login, ganti password, bulk add key, atur concurrency/enable, lihat stats harian, grafik per jam, dan **cache hit rate** per key.
 - 🔑 **Bulk add keys** — tempel banyak key sekaligus (baris per key), duplikat otomatis dilewati.
 - 📈 **Stats & usage** — requests, token input/output/cached, error, top models, live inflight/queued.
-- 🐳 **Docker & systemd** siap pakai (`docker-compose.yml`, `deploy/zro-pool.service`, `deploy/Caddyfile`).
+- 🐳 **Docker & systemd** siap pakai (`docker-compose.yml`, `deploy/multipool.service`, `deploy/Caddyfile`).
 
 ## 🚀 Quickstart (lokal)
 
-Prasyarat: **Node.js >= 20**.
+Prasyarat: **Rust >= 1.80** (`rustup`), atau pakai Docker (lihat bawah).
 
 ```bash
-node -v          # harus >= 20
-npm install
-npm start
+cargo build --release
+./target/release/multipool              # dashboard + API di :3600
+./target/release/multipool --help       # subcommand: tui, healthcheck
 ```
 
 Lalu:
@@ -101,19 +173,19 @@ Lalu:
 1. Buka dashboard: **http://localhost:3600/admin**
 2. Login `admin` / `admin` → **WAJIB ganti password segera** (menu ganti password di dashboard).
 3. Tab **Keys** → bulk add API key Zro Anda (satu key per baris).
-4. Tab **Gateway Keys** → buat gateway key baru (format `zrp_...`).
+4. Tab **Gateway Keys** → buat gateway key baru (format `mtp_...`).
 5. Point klien/tool Anda ke endpoint (lihat bawah). Selesai.
 
 Cek kesehatan service: `curl http://localhost:3600/healthz` → `{"ok":true,...}`.
 
 ## 🔌 Cara Pakai Endpoint
 
-Endpoint client kompatibel OpenAI: semua `METHOD /v1/*` diteruskan ke `ZRO_BASE_URL` dengan key upstream yang dipilih pool. Auth pakai **gateway key** (`Authorization: Bearer zrp_...`).
+Endpoint client kompatibel OpenAI: semua `METHOD /v1/*` diteruskan ke `ZRO_BASE_URL` dengan key upstream yang dipilih pool. Auth pakai **gateway key** (`Authorization: Bearer mtp_...`).
 
 ```bash
 # Chat completion (non-stream)
 curl http://localhost:3600/v1/chat/completions \
-  -H "Authorization: Bearer zrp_xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx" \
+  -H "Authorization: Bearer mtp_xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx" \
   -H "Content-Type: application/json" \
   -d '{
     "model": "glm-5.3",
@@ -122,12 +194,12 @@ curl http://localhost:3600/v1/chat/completions \
 
 # Streaming (SSE)
 curl http://localhost:3600/v1/chat/completions \
-  -H "Authorization: Bearer zrp_..." \
+  -H "Authorization: Bearer mtp_..." \
   -H "Content-Type: application/json" \
   -d '{"model":"glm-5.3","stream":true,"messages":[{"role":"user","content":"Halo"}]}'
 
 # Daftar model
-curl http://localhost:3600/v1/models -H "Authorization: Bearer zrp_..."
+curl http://localhost:3600/v1/models -H "Authorization: Bearer mtp_..."
 ```
 
 Di VPS, ganti `localhost` dengan IP VPS. Contoh lewat OpenAI SDK (Node.js):
@@ -136,8 +208,8 @@ Di VPS, ganti `localhost` dengan IP VPS. Contoh lewat OpenAI SDK (Node.js):
 import OpenAI from "openai";
 
 const client = new OpenAI({
-  baseURL: "http://VPS-IP:3600/v1",   // titik akhir zro-pool
-  apiKey: "zrp_xxxxxxxxxxxxxxxx",      // gateway key, BUKAN key Zro
+  baseURL: "http://VPS-IP:3600/v1",   // titik akhir multipool
+  apiKey: "mtp_xxxxxxxxxxxxxxxx",      // gateway key, BUKAN key Zro
 });
 
 const res = await client.chat.completions.create({
@@ -152,7 +224,7 @@ Di tool lain (LibreChat, Cherry Studio, SillyTavern, dsb.) isikan:
 | Setting | Nilai |
 |---|---|
 | Base URL | `http://VPS-IP:3600/v1` (atau `https://your-domain.com/v1` jika pakai Caddy) |
-| API Key | `zrp_...` (gateway key) |
+| API Key | `mtp_...` (gateway key) |
 | Model | mis. `glm-5.3` |
 
 ## 🖥️ Deploy di VPS
@@ -160,19 +232,21 @@ Di tool lain (LibreChat, Cherry Studio, SillyTavern, dsb.) isikan:
 ### Docker (rekomendasi)
 
 ```bash
-git clone <repo-anda> zro-pool && cd zro-pool   # atau rsync kode ke VPS
+git clone <repo-anda> multipool && cd multipool   # atau rsync kode ke VPS
 cp .env.example .env
 nano .env                # WAJIB: ganti ADMIN_PASSWORD
 docker compose up -d --build
+# kena rate limit Docker Hub? ganti image builder:
+# docker compose build --build-arg RUST_IMAGE=public.ecr.aws/docker/library/rust:1-bookworm
 ```
 
 - Dashboard: `http://VPS-IP:3600/admin` (login `admin`/`admin` — **GANTI SEGERA**).
-- Database SQLite tersimpan di named volume `zro_data`, aman walau container di-rebuild.
+- Database SQLite tersimpan di named volume `multipool_data`, aman walau container di-rebuild.
 - Lihat log: `docker compose logs -f`.
 
 ### systemd + Caddy (HTTPS otomatis)
 
-1. Ikuti langkah install di komentar atas [`deploy/zro-pool.service`](deploy/zro-pool.service) (ringkas: install Node 20, taruh kode di `/opt/zro-pool`, `npm install --omit=dev`, buat user `zro-pool`, salin `.env`, `systemctl enable --now zro-pool`).
+1. Ikuti langkah install di komentar atas [`deploy/multipool.service`](deploy/multipool.service) (ringkas: `cargo build --release`, pasang binary ke `/usr/local/bin/multipool`, buat user `multipool`, salin `.env` ke `/opt/multipool`, `systemctl enable --now multipool`).
 2. Pasang Caddy, arahkan DNS domain ke VPS, lalu pakai [`deploy/Caddyfile`](deploy/Caddyfile):
 
    ```bash
@@ -181,7 +255,7 @@ docker compose up -d --build
    sudo systemctl reload caddy
    ```
 
-3. Pastikan `TRUST_PROXY=1` di `.env`, lalu `sudo systemctl restart zro-pool`.
+3. Pastikan `TRUST_PROXY=1` di `.env`, lalu `sudo systemctl restart multipool`.
 4. Dashboard jadi `https://your-domain.com/admin` — Caddy mengurus sertifikat HTTPS otomatis.
 
 ## ⚙️ Environment Variables
@@ -191,11 +265,12 @@ docker compose up -d --build
 | `PORT` | `3600` | Port HTTP |
 | `ADMIN_USER` | `admin` | Username dashboard |
 | `ADMIN_PASSWORD` | `admin` | Password awal (di-seed kalau settings kosong) |
-| `ZRO_BASE_URL` | `https://zro.moonmath.ai` | Base URL pool pertama (`zro`) — **hanya dipakai saat seed awal**; setelah itu atur base URL tiap pool dari dashboard |
-| `DB_PATH` | `./data/zro-pool.db` | Lokasi file SQLite |
+| `ZRO_BASE_URL` | (kosong) | Opsional: buat pool pertama `zro` otomatis saat database kosong. Tanpa ini, install baru mulai tanpa provider |
+| `DB_PATH` | `./data/multipool.db` | Lokasi file SQLite |
 | `TRUST_PROXY` | (kosong) | Set `1` kalau di belakang reverse proxy |
 | `LOG_LEVEL` | `info` | Log level pino |
 | `LOG_RETENTION_DAYS` | `30` | Lama `request_log` disimpan (dipakai grafik pemakaian) |
+| `PUBLIC_URL` | (otomatis) | URL publik dashboard untuk redirect URI OAuth, mis. `https://pool.example.com` |
 
 Lihat [`.env.example`](.env.example) untuk contoh + komentar lengkap.
 
@@ -214,18 +289,19 @@ Definisi **eligible**: enabled, status tidak `dead`, tidak sedang cooldown, dan 
 ## 🧪 Testing
 
 ```bash
-npm test
+npm test        # = cargo build --release && node test/e2e.mjs
 ```
 
-Suite e2e ini **spawn mock upstream sendiri** (`test/mock-upstream.js`, pure `node:http`) plus instance server sungguhan — **tanpa key asli, tanpa internet**. Skenario mencakup: login, bulk add, distribusi request, 429/401 handling (cooldown & dead), streaming SSE + pencatatan usage, antrean saat concurrency penuh, ganti mode routing, ganti password, `/healthz`, plus multi-pool: pool kedua, key khusus pool (403 ke pool lain), auto-routing master key (prefix/pola/daftar model/default), `/v1/models` gabungan, token admin `zra_`, stats per pool, nonaktif & hapus pool, plus non-OpenAI: terjemahan Anthropic & Gemini (non-stream, streaming, tool calling bolak-balik, usage/cache, error), passthrough native (`/messages`, `generateContent`), key Gemini mati via 400, dan pool generic dengan auth query param + failover 402. Exit code `0` = semua pass.
+Suite e2e (Node, builtins saja — hanya untuk test) **spawn mock upstream sendiri** (`test/mock-upstream.js`, pure `node:http`) plus binary `target/release/multipool` sungguhan (`E2E_SERVER=<path>` untuk build lain) — **tanpa key asli, tanpa internet**. Skenario mencakup: login, bulk add, distribusi request, 429/401 handling (cooldown & dead), streaming SSE + pencatatan usage, antrean saat concurrency penuh, ganti mode routing, ganti password, `/healthz`, plus multi-pool: pool kedua, key khusus pool (403 ke pool lain), auto-routing master key (prefix/pola/daftar model/default), `/v1/models` gabungan, token admin `mtpa_`, stats per pool, nonaktif & hapus pool, plus non-OpenAI: terjemahan Anthropic & Gemini (non-stream, streaming, tool calling bolak-balik, usage/cache, error), passthrough native (`/messages`, `generateContent`), key Gemini mati via 400, dan pool generic dengan auth query param + failover 402; v2.3: breakpoint `cache_control` otomatis + cache write, `prompt_cache_key`, sticky wait affinity, log terbaru & stream SSE, OAuth client credentials / refresh token (401 → refresh & ulang) / authorization code + PKCE. Exit code `0` = semua pass.
 
 ## 🔐 Keamanan & Catatan
 
 - **Ganti password default segera.** `admin`/`admin` hanya untuk setup pertama. Login dibatasi 5 percobaan gagal per IP (kunci 60 detik).
+- **Database berisi rahasia**: API key upstream, client secret & refresh token OAuth disimpan apa adanya di SQLite — batasi akses file `DB_PATH` dan backup-nya.
 - **Gateway key adalah rahasia** — perlakukan seperti password. Revoked/disable kapan saja dari dashboard.
 - **Selalu pakai HTTPS di produksi** (contoh Caddy disertakan, sertifikat otomatis). Jangan expose `3600` polos ke internet kalau bisa; set `TRUST_PROXY=1` di belakang proxy.
-- **Backup = salin file SQLite** di `DB_PATH` (default `./data/zro-pool.db`; volume `zro_data` di Docker). Request log di-prune otomatis setelah `LOG_RETENTION_DAYS` hari (default 30).
-- ⚠️ **PERINGATAN ToS:** penggunaan banyak akun / pooling key Zro **berpotensi melanggar Terms of Service** Zro. Risiko terburuk: **semua akun di-banned massal** sekaligus. Pakai dengan sadar dan tanggung jawab resikonya.
+- **Backup = salin file SQLite** di `DB_PATH` (default `./data/multipool.db`; volume `multipool_data` di Docker). Request log di-prune otomatis setelah `LOG_RETENTION_DAYS` hari (default 30).
+- ⚠️ **PERINGATAN ToS:** penggunaan banyak akun / pooling key **berpotensi melanggar Terms of Service** provider. Risiko terburuk: **semua akun di-banned massal** sekaligus. Pakai dengan sadar dan tanggung jawab resikonya.
 - 📊 Semua **data usage per key** (total request, token input/output/cached, cache hit rate, jumlah error) kelihatan transparan di dashboard — berguna untuk memantau akun mana yang boros/mendekati batas.
 
 ---

@@ -1,4 +1,4 @@
-// zro-pool e2e test — spawns mock upstream + gateway, runs SPEC scenarios.
+// multipool e2e test — spawns mock upstream + gateway, runs SPEC scenarios.
 // Node builtins only. Exit 0 = all pass.
 import { spawn } from 'node:child_process';
 import { rmSync } from 'node:fs';
@@ -74,7 +74,8 @@ rmSync(DB + '-wal', { force: true });
 rmSync(DB + '-shm', { force: true });
 
 start('node', ['test/mock-upstream.js'], { MOCK_PORT: String(MOCK_PORT) });
-start('node', ['server.js'], {
+// E2E_SERVER=<path> runs the suite against another build (default: the release binary)
+start(process.env.E2E_SERVER || './target/release/multipool', [], {
   PORT: '3601',
   ZRO_BASE_URL: `http://127.0.0.1:${MOCK_PORT}`,
   DB_PATH: DB,
@@ -92,7 +93,7 @@ try {
     cookie = '';
     const ok = await api('/admin/api/login', { method: 'POST', body: { user: 'admin', password: 'admin' } });
     assert.equal(ok.status, 200);
-    assert.ok(cookie.startsWith('zrp_admin='));
+    assert.ok(cookie.startsWith('mtp_admin='));
   });
 
   let gwKey = '';
@@ -106,10 +107,10 @@ try {
     assert.equal(r.json.duplicates, 0);
   });
 
-  await step('3. buat gateway key (zrp_...)', async () => {
+  await step('3. buat gateway key (mtp_...)', async () => {
     const r = await api('/admin/api/gateway-keys', { method: 'POST', body: { name: 'e2e' } });
     assert.equal(r.status, 200);
-    assert.ok(r.json.key.startsWith('zrp_'));
+    assert.ok(r.json.key.startsWith('mtp_'));
     gwKey = r.json.key;
   });
 
@@ -261,7 +262,7 @@ try {
     const r = await chat(gwB, 'llama-4');
     assert.equal(r.status, 200, r.text);
     assert.equal(r.json.provider, 'b');
-    assert.equal(r.headers.get('x-zro-pool'), 'b');
+    assert.equal(r.headers.get('x-multipool'), 'b');
     assert.ok(r.json.choices[0].message.content.match(/-111|-222/));
     const viaPath = await chat(gwB, 'llama-4', '/p/b/v1/chat/completions');
     assert.equal(viaPath.json.provider, 'b');
@@ -311,20 +312,20 @@ try {
     assert.deepEqual(refreshed.json.models, ['llama-4', 'qwen-3']);
   });
 
-  await step('16. REST admin pakai token zra_ (tanpa cookie)', async () => {
+  await step('16. REST admin pakai token mtpa_ (tanpa cookie)', async () => {
     const t = await api('/admin/api/tokens', { method: 'POST', body: { name: 'bot' } });
-    assert.ok(t.json.token.startsWith('zra_'));
+    assert.ok(t.json.token.startsWith('mtpa_'));
     const ok = await api('/admin/api/pools', { auth: t.json.token, noCookie: true });
     assert.equal(ok.status, 200);
     assert.equal(ok.json.pools.length, 2);
     const add = await api(`/admin/api/pools/${poolB}/keys`, { method: 'POST', auth: t.json.token, noCookie: true, body: { keys: 'sk-b-333' } });
     assert.equal(add.json.added, 1);
-    const wrong = await api('/admin/api/pools', { auth: 'zra_salah', noCookie: true });
+    const wrong = await api('/admin/api/pools', { auth: 'mtpa_salah', noCookie: true });
     assert.equal(wrong.status, 401);
     const gwAsAdmin = await api('/admin/api/pools', { auth: gwKey, noCookie: true });
     assert.equal(gwAsAdmin.status, 401, 'gateway key tidak boleh jadi admin');
     const listed = (await api('/admin/api/tokens')).json.tokens;
-    assert.ok(listed.length === 1 && !('token_hash' in listed[0]) && listed[0].token_hint.startsWith('zra_'));
+    assert.ok(listed.length === 1 && !('token_hash' in listed[0]) && listed[0].token_hint.startsWith('mtpa_'));
     await api(`/admin/api/tokens/${t.json.id}`, { method: 'DELETE' });
     const revoked = await api('/admin/api/pools', { auth: t.json.token, noCookie: true });
     assert.equal(revoked.status, 401);
@@ -403,7 +404,7 @@ try {
       },
     });
     assert.equal(r.status, 200, r.text);
-    assert.equal(r.headers.get('x-zro-pool'), 'claude');
+    assert.equal(r.headers.get('x-multipool'), 'claude');
     assert.equal(r.json.object, 'chat.completion');
     assert.equal(r.json.choices[0].message.content, 'anthropic|claude-uji-1|sys=Kamu asisten|n=1|max=77|stop=XX|last=halo claude');
     assert.equal(r.json.choices[0].finish_reason, 'stop');
@@ -472,7 +473,7 @@ try {
       body: { model: 'gemini-uji-flash', max_tokens: 33, temperature: 0.5, messages: [{ role: 'system', content: 'S' }, { role: 'user', content: 'halo gem' }] },
     });
     assert.equal(r.status, 200, r.text);
-    assert.equal(r.headers.get('x-zro-pool'), 'gem');
+    assert.equal(r.headers.get('x-multipool'), 'gem');
     assert.equal(r.json.choices[0].message.content, 'gemini|gemini-uji-flash|sys=S|n=1|max=33|temp=0.5|last=halo gem');
     assert.equal(r.json.usage.prompt_tokens, 60);
     assert.equal(r.json.usage.prompt_tokens_details.cached_tokens, 30);
@@ -545,13 +546,13 @@ try {
     assert.match(amb.json.error.message, /b2\/llama-4, b3\/llama-4/);
     const pick = await chat(gwKey, 'b3/llama-4');
     assert.equal(pick.status, 200);
-    assert.equal(pick.headers.get('x-zro-pool'), 'b3');
+    assert.equal(pick.headers.get('x-multipool'), 'b3');
     assert.equal(pick.json.model, 'llama-4');
     const unique = await chat(gwKey, 'glm-5.3');
-    assert.equal(unique.headers.get('x-zro-pool'), 'zro', 'model unik tetap auto-routing');
+    assert.equal(unique.headers.get('x-multipool'), 'zro', 'model unik tetap auto-routing');
     await api(`/admin/api/pools/${ids.b2}`, { method: 'PATCH', body: { model_patterns: 'llama-*' } });
     const byPattern = await chat(gwKey, 'llama-4');
-    assert.equal(byPattern.headers.get('x-zro-pool'), 'b2', 'pola model memecah kebuntuan');
+    assert.equal(byPattern.headers.get('x-multipool'), 'b2', 'pola model memecah kebuntuan');
     await api(`/admin/api/pools/${ids.b3}`, { method: 'PATCH', body: { model_patterns: 'llama-4' } });
     assert.equal((await chat(gwKey, 'llama-4')).json.error.code, 'ambiguous_model', 'pola bentrok juga ambigu');
     const scoped = await chat(gwB, 'llama-4');
@@ -580,6 +581,171 @@ try {
     assert.ok(week.totals.requests >= u.totals.requests);
     assert.equal((await api('/admin/api/usage?range=today')).status, 200);
     assert.equal((await api('/admin/api/usage?range=1y')).status, 400);
+  });
+
+  // ===================== v2.3: cache, logs, OAuth =====================
+  const mkPool = async (body, keys) => {
+    const r = await api('/admin/api/pools', { method: 'POST', body });
+    assert.equal(r.status, 200, r.text);
+    if (keys) await api(`/admin/api/pools/${r.json.id}/keys`, { method: 'POST', body: { keys } });
+    return r.json.id;
+  };
+
+  await step('30. cache anthropic: breakpoint cache_control otomatis (tools, system, turn terakhir & user sebelumnya) + cache write tercatat', async () => {
+    ids.cw = await mkPool({ slug: 'claudecw', api_format: 'anthropic', base_url: `http://127.0.0.1:${MOCK_PORT}/anth/v1` }, 'sk-ant-cw-1');
+    const body = {
+      model: 'claudecw/claude-uji-1', tools: weatherTool,
+      messages: [{ role: 'system', content: 'S' }, { role: 'user', content: 'a' }, { role: 'assistant', content: 'b' }, { role: 'user', content: 'c' }],
+    };
+    const r = await api('/v1/chat/completions', { method: 'POST', auth: gwKey, body });
+    assert.equal(r.status, 200, r.text);
+    assert.equal(r.json.choices[0].message.content, 'cc=tool0,sys0,m0,m2');
+    assert.equal(r.json.usage.prompt_tokens, 80, 'input + cache write');
+    const u = (await api('/admin/api/usage?range=today')).json.providers.find((p) => p.slug === 'claudecw');
+    assert.equal(u.cache_write_tokens, 30);
+    await api(`/admin/api/pools/${ids.cw}`, { method: 'PATCH', body: { auto_cache: false } });
+    const off = await api('/v1/chat/completions', { method: 'POST', auth: gwKey, body });
+    assert.equal(off.json.choices[0].message.content, 'cc=', 'auto_cache=false tidak menambah breakpoint');
+  });
+
+  await step('31. cache openai: prompt_cache_key stabil per percakapan (opsional per pool)', async () => {
+    ids.oc = await mkPool({ slug: 'oc', base_url: `http://127.0.0.1:${MOCK_PORT}/b/v1`, cache_key: true }, 'sk-oc-1');
+    const conv = (extra) => ({ model: 'oc/qwen-3', messages: [{ role: 'system', content: 'sama' }, { role: 'user', content: 'awal' }, ...extra] });
+    const a = await api('/v1/chat/completions', { method: 'POST', auth: gwKey, body: conv([]) });
+    const b = await api('/v1/chat/completions', { method: 'POST', auth: gwKey, body: conv([{ role: 'assistant', content: 'x' }, { role: 'user', content: 'lanjut' }]) });
+    assert.match(a.json.prompt_cache_key, /^mtp-[0-9a-f]{32}$/);
+    assert.equal(a.json.prompt_cache_key, b.json.prompt_cache_key, 'percakapan sama → key sama');
+    const other = await api('/v1/chat/completions', { method: 'POST', auth: gwKey, body: { model: 'oc/qwen-3', messages: [{ role: 'user', content: 'beda' }] } });
+    assert.notEqual(other.json.prompt_cache_key, a.json.prompt_cache_key);
+    const own = await api('/v1/chat/completions', { method: 'POST', auth: gwKey, body: { ...conv([]), prompt_cache_key: 'milik-klien' } });
+    assert.equal(own.json.prompt_cache_key, 'milik-klien', 'key dari klien tidak ditimpa');
+    const offPool = await chat(gwKey, 'b3/qwen-3');
+    assert.equal(offPool.json.prompt_cache_key, null, 'pool tanpa opsi tidak mengirim key');
+  });
+
+  await step('32. affinity sticky wait: key yang dipin sedang penuh → ditunggu, bukan pindah key', async () => {
+    ids.stk = await mkPool({ slug: 'stk', base_url: `http://127.0.0.1:${MOCK_PORT}/v1`, sticky_wait_ms: 4000 }, 'sk-slow-s1\nsk-slow-s2');
+    for (const k of (await api(`/admin/api/pools/${ids.stk}/keys`)).json.keys) {
+      await api(`/admin/api/keys/${k.id}`, { method: 'PATCH', body: { concurrency_limit: 1 } });
+    }
+    const body = { model: 'glm-5.3', messages: [{ role: 'user', content: 'sesi lengket' }] };
+    const first = await api('/p/stk/v1/chat/completions', { method: 'POST', auth: gwKey, body });
+    const pinned = first.json.choices[0].message.content;
+    const both = await Promise.all([0, 1].map(() => api('/p/stk/v1/chat/completions', { method: 'POST', auth: gwKey, body })));
+    for (const r of both) assert.equal(r.json.choices[0].message.content, pinned, 'harus tetap di key yang dipin');
+  });
+
+  await step('33. log: GET /admin/api/logs + stream SSE menerima request baru', async () => {
+    const recent = (await api('/admin/api/logs?limit=5')).json.logs;
+    assert.equal(recent.length, 5);
+    assert.ok(recent[0].id > recent[4].id && recent[0].pool_slug, JSON.stringify(recent[0]));
+    const errs = (await api('/admin/api/logs?errors=1&limit=50')).json.logs;
+    assert.ok(errs.every((l) => l.status >= 400));
+    const ac = new AbortController();
+    const res = await fetch(`${GW}/admin/api/logs/stream?pool_id=1`, { headers: { cookie }, signal: ac.signal });
+    assert.equal(res.status, 200);
+    assert.match(res.headers.get('content-type'), /event-stream/);
+    const reader = res.body.getReader();
+    const dec = new TextDecoder();
+    let buf = '';
+    const got = (async () => {
+      for (;;) {
+        const { value, done } = await reader.read();
+        if (done) return null;
+        buf += dec.decode(value);
+        const m = /event: log\nid: \d+\ndata: (.*)\n/.exec(buf);
+        if (m) return JSON.parse(m[1]);
+      }
+    })();
+    await sleep(100);
+    await chat(gwKey, 'b3/qwen-3'); // other pool: must be filtered out
+    await chat(gwKey, 'zro/glm-5.3');
+    const ev = await Promise.race([got, sleep(3000).then(() => 'timeout')]);
+    ac.abort();
+    assert.notEqual(ev, 'timeout', 'tidak ada event log');
+    assert.equal(ev.pool_slug, 'zro');
+    assert.equal(ev.model, 'glm-5.3');
+    assert.equal(ev.status, 200);
+    assert.equal(ev.gw_name, 'e2e');
+  });
+
+  const OA = `http://127.0.0.1:${MOCK_PORT}/oauth`;
+  await step('34. OAuth client_credentials: hubungkan akun ke pool, request pakai access token', async () => {
+    const bad = await api('/admin/api/oauth/clients', { method: 'POST', body: { name: 'x', grant_type: 'client_credentials', token_url: `${OA}/token`, client_id: 'cid-mock' } });
+    assert.equal(bad.status, 400, 'client_credentials tanpa secret ditolak');
+    const c = await api('/admin/api/oauth/clients', { method: 'POST', body: { name: 'Entra uji', preset: 'microsoft', grant_type: 'client_credentials', token_url: `${OA}/token`, client_id: 'cid-mock', client_secret: 'csecret-mock', scopes: 'x/.default' } });
+    assert.equal(c.status, 200, c.text);
+    ids.occ = c.json.id;
+    ids.vertex = await mkPool({ slug: 'vertex', base_url: `http://127.0.0.1:${MOCK_PORT}/oa/v1` });
+    const con = await api(`/admin/api/oauth/clients/${ids.occ}/connect`, { method: 'POST', body: { pool_id: ids.vertex, label: 'app' } });
+    assert.equal(con.status, 200, con.text);
+    const r = await api('/p/vertex/v1/chat/completions', { method: 'POST', auth: gwKey, body: { model: 'vertex-uji', messages: [{ role: 'user', content: 'hai' }] } });
+    assert.equal(r.status, 200, r.text);
+    assert.equal(r.json.choices[0].message.content, 'oauth ok (app)');
+    const k = (await api(`/admin/api/pools/${ids.vertex}/keys`)).json.keys[0];
+    assert.ok(k.is_oauth && k.oauth_expires_at > Date.now() && k.key_masked.startsWith('OAuth'));
+    const list = (await api('/admin/api/oauth/clients')).json;
+    assert.equal(list.clients.find((x) => x.id === ids.occ).client_secret_set, true);
+    assert.ok(!JSON.stringify(list).includes('csecret-mock'), 'secret tidak boleh bocor');
+    assert.equal(list.redirect_uri, `${GW}/admin/oauth/callback`);
+  });
+
+  await step('35. OAuth refresh token: 401 dari upstream → refresh otomatis & ulang; refresh token dicabut → ditolak', async () => {
+    const c = await api('/admin/api/oauth/clients', { method: 'POST', body: { name: 'RT uji', grant_type: 'refresh_token', token_url: `${OA}/token`, client_id: 'cid-mock' } });
+    ids.ort = c.json.id;
+    const rt = await api('/admin/api/oauth/clients/' + ids.ort + '/connect', { method: 'POST', body: { pool_id: ids.vertex, refresh_token: 'rt-abc' } });
+    assert.equal(rt.status, 200, rt.text);
+    // only this account in the pool now, so the request must use it
+    for (const k of (await api(`/admin/api/pools/${ids.vertex}/keys`)).json.keys) {
+      if (k.oauth_client_id === ids.occ) await api(`/admin/api/keys/${k.id}`, { method: 'PATCH', body: { enabled: false } });
+    }
+    const ok1 = await api('/p/vertex/v1/chat/completions', { method: 'POST', auth: gwKey, body: { model: 'vertex-uji', messages: [{ role: 'user', content: '1' }] } });
+    assert.equal(ok1.json.choices[0].message.content, 'oauth ok (rt-abc)');
+    const before = (await (await fetch(`${OA}/stats`)).json()).grants.refresh_token;
+    await fetch(`${OA}/revoke-all`, { method: 'POST' });
+    const ok2 = await api('/p/vertex/v1/chat/completions', { method: 'POST', auth: gwKey, body: { model: 'vertex-uji', messages: [{ role: 'user', content: '2' }] } });
+    assert.equal(ok2.status, 200, ok2.text);
+    const after = (await (await fetch(`${OA}/stats`)).json()).grants.refresh_token;
+    assert.equal(after, before + 1, 'tepat satu refresh');
+    const revoked = await api('/admin/api/oauth/clients/' + ids.ort + '/connect', { method: 'POST', body: { pool_id: ids.vertex, refresh_token: 'rt-revoked' } });
+    assert.equal(revoked.status, 400);
+    assert.match(revoked.json.error, /expired or revoked/);
+  });
+
+  await step('36. OAuth authorization code + PKCE: alur browser lengkap, state sekali pakai', async () => {
+    const c = await api('/admin/api/oauth/clients', { method: 'POST', body: { name: 'Google uji', preset: 'google', grant_type: 'authorization_code', auth_url: `${OA}/authorize`, token_url: `${OA}/token`, client_id: 'cid-mock', client_secret: 'csecret-mock', scopes: 's1 s2', extra_params: 'access_type=offline&prompt=consent' } });
+    assert.equal(c.status, 200, c.text);
+    ids.oac = c.json.id;
+    const a = await api(`/admin/api/oauth/clients/${ids.oac}/authorize`, { method: 'POST', body: { pool_id: ids.vertex } });
+    assert.equal(a.status, 200, a.text);
+    const u = new URL(a.json.url);
+    assert.equal(u.searchParams.get('code_challenge_method'), 'S256');
+    assert.equal(u.searchParams.get('access_type'), 'offline');
+    assert.equal(u.searchParams.get('redirect_uri'), `${GW}/admin/oauth/callback`);
+    const consent = await fetch(a.json.url, { redirect: 'manual' });
+    const cb = consent.headers.get('location');
+    assert.ok(cb.startsWith(`${GW}/admin/oauth/callback?`), cb);
+    const done = await fetch(cb);
+    const html = await done.text();
+    assert.equal(done.status, 200, html);
+    assert.match(html, /budi@example\.com/);
+    const replay = await fetch(cb);
+    assert.equal(replay.status, 400, 'state tidak boleh dipakai ulang');
+    const accts = (await api('/admin/api/oauth/accounts')).json.accounts;
+    const mine = accts.find((x) => x.oauth_subject === 'budi@example.com');
+    assert.ok(mine && mine.pool_slug === 'vertex' && mine.oauth_has_refresh, JSON.stringify(mine));
+    const ref = await api(`/admin/api/keys/${mine.id}/oauth/refresh`, { method: 'POST' });
+    assert.equal(ref.status, 200, ref.text);
+    const badState = await fetch(`${GW}/admin/oauth/callback?code=x&state=ngasal`);
+    assert.equal(badState.status, 400);
+  });
+
+  await step('37. OAuth client yang masih dipakai tidak bisa dihapus', async () => {
+    const del = await api(`/admin/api/oauth/clients/${ids.oac}`, { method: 'DELETE' });
+    assert.equal(del.status, 400);
+    const accts = (await api('/admin/api/oauth/accounts')).json.accounts.filter((x) => x.oauth_client_id === ids.oac);
+    for (const a of accts) await api(`/admin/api/keys/${a.id}`, { method: 'DELETE' });
+    assert.equal((await api(`/admin/api/oauth/clients/${ids.oac}`, { method: 'DELETE' })).status, 200);
   });
 } finally {
   for (const p of children) {
