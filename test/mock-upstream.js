@@ -34,6 +34,10 @@ function sendJson(res, status, payload, extraHeaders = {}) {
 
 // Optional path prefix simulates a second provider: /b/v1/... → provider "b".
 const MODELS = { root: ['glm-5.3', 'glm-5.3-air'], b: ['llama-4', 'qwen-3'] };
+// headers echoed back so tests can check per-provider extra headers
+const ECHO_HEADERS = ['x-org-id', 'x-title', 'http-referer', 'api-version', 'x-tenant'];
+const pickHeaders = (req) => Object.fromEntries(ECHO_HEADERS.filter((h) => req.headers[h] != null).map((h) => [h, req.headers[h]]));
+let lastModelsHeaders = {};
 
 async function handleChat(req, res, raw, provider = 'root') {
   const text = raw.toString('utf8').trim();
@@ -93,6 +97,7 @@ async function handleChat(req, res, raw, provider = 'root') {
     id: 'chatcmpl-mock',
     model: body.model ?? null, // echo so tests can check "slug/model" stripping
     prompt_cache_key: body.prompt_cache_key ?? null,
+    headers_seen: pickHeaders(req),
     provider,
     choices: [{ message: { role: 'assistant', content } }],
     usage,
@@ -357,7 +362,9 @@ const server = http.createServer((req, res) => {
         provider = 'b';
         pathname = pathname.slice(2);
       }
+      if (pathname === '/mock/last-models-headers') return sendJson(res, 200, lastModelsHeaders);
       if (req.method === 'GET' && pathname === '/v1/models') {
+        lastModelsHeaders = pickHeaders(req);
         return sendJson(res, 200, {
           object: 'list',
           data: MODELS[provider].map((id) => ({ id })),

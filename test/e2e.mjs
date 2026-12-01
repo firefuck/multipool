@@ -746,6 +746,56 @@ try {
     for (const a of accts) await api(`/admin/api/keys/${a.id}`, { method: 'DELETE' });
     assert.equal((await api(`/admin/api/oauth/clients/${ids.oac}`, { method: 'DELETE' })).status, 200);
   });
+
+  await step('38. header tambahan per provider: terkirim ke upstream, klien menang, auth terlindungi, validasi', async () => {
+    const base = `http://127.0.0.1:${MOCK_PORT}/b/v1`;
+    const c = await api('/admin/api/pools', { method: 'POST', body: {
+      slug: 'xh', base_url: base, extra_headers: { 'X-Org-Id': 'org-123', 'X-Title': 'dari-pool', 'api-version': '2024-10-21' },
+    } });
+    assert.equal(c.status, 200, c.text);
+    ids.xh = c.json.id;
+    await api(`/admin/api/pools/${ids.xh}/keys`, { method: 'POST', body: { keys: 'sk-xh-1234' } });
+    const view = (await api(`/admin/api/pools/${ids.xh}`)).json;
+    assert.deepEqual(view.extra_headers, { 'X-Org-Id': 'org-123', 'X-Title': 'dari-pool', 'api-version': '2024-10-21' });
+
+    const call = async (extra = {}) => {
+      const res = await fetch(`${GW}/v1/chat/completions`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', authorization: `Bearer ${gwKey}`, ...extra },
+        body: JSON.stringify({ model: 'xh/qwen-3', messages: [{ role: 'user', content: 'header?' }] }),
+      });
+      return res.json();
+    };
+    const a = await call();
+    assert.deepEqual(a.headers_seen, { 'x-org-id': 'org-123', 'x-title': 'dari-pool', 'api-version': '2024-10-21' });
+    assert.equal(a.choices[0].message.content, 'halo dari 1234', 'key upstream tetap dipakai');
+    const b = await call({ 'X-Title': 'dari-klien' });
+    assert.equal(b.headers_seen['x-title'], 'dari-klien', 'header klien menang atas header provider');
+
+    const refreshed = await api(`/admin/api/pools/${ids.xh}/models/refresh`, { method: 'POST' });
+    assert.equal(refreshed.status, 200, refreshed.text);
+    const mh = await (await fetch(`http://127.0.0.1:${MOCK_PORT}/mock/last-models-headers`)).json();
+    assert.equal(mh['x-org-id'], 'org-123', 'header tambahan ikut saat ambil daftar model');
+
+    const patch = (extra_headers) => api(`/admin/api/pools/${ids.xh}`, { method: 'PATCH', body: { extra_headers } });
+    for (const bad of ['Host: x', 'Authorization: Bearer x', 'Bad Name: x', 'tanpa-titik-dua', { 'X-A': 'satu\ndua' }, 'X-A: 1\nx-a: 2',
+      Object.fromEntries(Array.from({ length: 21 }, (_, i) => [`X-H${i}`, 'v']))]) {
+      const r = await patch(bad);
+      assert.equal(r.status, 400, `harus ditolak: ${JSON.stringify(bad)} → ${r.text}`);
+    }
+    assert.equal((await patch('# komentar\nX-Tenant: abc\n\n')).status, 200);
+    assert.deepEqual((await api(`/admin/api/pools/${ids.xh}`)).json.extra_headers, { 'X-Tenant': 'abc' });
+    await api(`/admin/api/pools/${ids.xh}`, { method: 'PATCH', body: { name: 'XH ganti nama' } });
+    assert.deepEqual((await api(`/admin/api/pools/${ids.xh}`)).json.extra_headers, { 'X-Tenant': 'abc' }, 'PATCH lain tidak menghapus header');
+    const t = await call();
+    assert.deepEqual(t.headers_seen, { 'x-tenant': 'abc' });
+    // header key: switching the pool to x-api-key auth must not collide with an existing extra header of that name
+    assert.equal((await api(`/admin/api/pools/${ids.xh}`, { method: 'PATCH', body: { extra_headers: 'x-api-key: bocor' } })).status, 200);
+    const sw = await api(`/admin/api/pools/${ids.xh}`, { method: 'PATCH', body: { auth_style: 'header', auth_name: 'x-api-key' } });
+    assert.equal(sw.status, 400, 'header tambahan tidak boleh menimpa header key');
+    assert.equal((await patch('')).status, 200);
+    assert.deepEqual((await api(`/admin/api/pools/${ids.xh}`)).json.extra_headers, {});
+  });
 } finally {
   for (const p of children) {
     p.kill('SIGTERM');

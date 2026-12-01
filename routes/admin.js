@@ -14,7 +14,7 @@ import {
   deleteClientRow, connectDirect, insertOAuthKey, startAuthorization, finishAuthorization, refreshKey, maskToken,
 } from '../lib/oauth.js';
 import { VERSION, refreshModels, cachedModels } from '../lib/proxy.js';
-import { API_FORMATS, AUTH_STYLES, FORMAT_AUTH_DEFAULTS, usesModels } from '../lib/adapters.js';
+import { API_FORMATS, AUTH_STYLES, FORMAT_AUTH_DEFAULTS, usesModels, parseExtraHeaders } from '../lib/adapters.js';
 
 const publicDir = join(dirname(fileURLToPath(import.meta.url)), '..', 'public');
 
@@ -98,6 +98,7 @@ function poolView(p, last24h) {
     auto_cache: !!c.auto_cache,
     cache_key: !!c.cache_key,
     sticky_wait_ms: c.sticky_wait_ms,
+    extra_headers: (() => { try { return JSON.parse(c.extra_headers || '{}'); } catch { return {}; } })(),
     models: cachedModels(p),
     models_cached_at: c.models_cached_at,
     is_default: Number(getSetting('default_pool_id', '0')) === c.id,
@@ -121,9 +122,9 @@ function poolInput(b, base = null) {
         auth_name: base.auth_name, enabled: base.enabled ? 1 : 0,
         routing_mode: base.routing_mode, queue_timeout_ms: base.queue_timeout_ms, failback: base.failback ? 1 : 0,
         model_patterns: base.model_patterns, auto_cache: base.auto_cache ? 1 : 0, cache_key: base.cache_key ? 1 : 0,
-        sticky_wait_ms: base.sticky_wait_ms }
+        sticky_wait_ms: base.sticky_wait_ms, extra_headers: base.extra_headers || '{}' }
     : { slug: '', name: '', base_url: '', api_format: 'openai', auth_style: 'bearer', auth_name: '', enabled: 1, routing_mode: 'affinity', queue_timeout_ms: 30000,
-        failback: 1, model_patterns: '', auto_cache: 1, cache_key: 0, sticky_wait_ms: 2000 };
+        failback: 1, model_patterns: '', auto_cache: 1, cache_key: 0, sticky_wait_ms: 2000, extra_headers: '{}' };
 
   if (b.slug != null) out.slug = String(b.slug).trim().toLowerCase();
   if (!SLUG_RE.test(out.slug)) return { error: 'slug wajib: huruf kecil/angka/-/_ (maks 40), mis. "openrouter"' };
@@ -176,6 +177,10 @@ function poolInput(b, base = null) {
     out.sticky_wait_ms = Math.round(w);
   }
   if (b.enabled != null) out.enabled = b.enabled ? 1 : 0;
+  // validated after auth is final, so the key's header can't be shadowed
+  const xh = parseExtraHeaders(b.extra_headers !== undefined ? b.extra_headers : JSON.parse(out.extra_headers || '{}'), out);
+  if (xh.error) return { error: xh.error };
+  out.extra_headers = JSON.stringify(xh.headers);
   if (b.model_patterns != null) {
     const src = Array.isArray(b.model_patterns) ? b.model_patterns.join('\n') : String(b.model_patterns);
     out.model_patterns = src.split(/[\n,]+/).map((s) => s.trim()).filter(Boolean).slice(0, 100).join('\n');

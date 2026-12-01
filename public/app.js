@@ -54,7 +54,7 @@ const ROUTING_DESC = {
 
 const API_REF = [
   ['GET', '/admin/api/pools', 'Daftar provider (pool) + statistik 24 jam & live'],
-  ['POST', '/admin/api/pools', 'Buat pool {slug, name, base_url, api_format: openai|anthropic|gemini|generic, auth_style: bearer|header|query, auth_name, routing_mode, queue_timeout_ms, failback, model_patterns, auto_cache, cache_key, sticky_wait_ms}'],
+  ['POST', '/admin/api/pools', 'Buat pool {slug, name, base_url, api_format: openai|anthropic|gemini|generic, auth_style: bearer|header|query, auth_name, routing_mode, queue_timeout_ms, failback, model_patterns, auto_cache, cache_key, sticky_wait_ms, extra_headers: {"Nama": "nilai"}}'],
   ['GET', '/admin/api/pools/:id', 'Detail satu pool'],
   ['PATCH', '/admin/api/pools/:id', 'Ubah provider (field sama seperti POST, + enabled)'],
   ['DELETE', '/admin/api/pools/:id', 'Hapus provider beserta key-nya'],
@@ -1129,6 +1129,7 @@ function fillPoolForm() {
   $('#routing-desc').textContent = ROUTING_DESC[p.routing_mode] ?? '';
   $('#pf-failback').checked = !!p.failback;
   $('#pf-patterns').value = p.model_patterns;
+  $('#pf-headers').value = headersToText(p.extra_headers);
   $('#pf-auto-cache').checked = !!p.auto_cache;
   $('#pf-cache-key').checked = !!p.cache_key;
   $('#pf-sticky').value = String((p.sticky_wait_ms ?? 2000) / 1000);
@@ -1285,6 +1286,9 @@ function applyFormat(prefix, fmt, setAuth = true) {
   syncAuthName(prefix);
   if (prefix === 'pf') syncCacheRows();
 }
+
+/** {Name: value} ⇄ "Name: value" lines for the extra-headers textarea. */
+const headersToText = (o) => Object.entries(o || {}).map(([k, v]) => `${k}: ${v}`).join('\n');
 
 const authBody = (prefix) => ({
   api_format: $(`#${prefix}-format`).value,
@@ -2022,6 +2026,7 @@ $('#pool-new-form').addEventListener('submit', async (ev) => {
         ...authBody('pn'),
         routing_mode: $('#pn-routing').value,
         model_patterns: $('#pn-patterns').value,
+        extra_headers: $('#pn-headers').value,
       },
     });
     toast(`Provider "${r.slug}" dibuat — sekarang tambahkan key`);
@@ -2065,6 +2070,7 @@ $('#pool-form').addEventListener('submit', async (ev) => {
     cache_key: $('#pf-cache-key').checked,
     sticky_wait_ms: Math.round(Math.max(0, Math.min(30, Number($('#pf-sticky').value) || 0)) * 1000),
     model_patterns: $('#pf-patterns').value,
+    extra_headers: $('#pf-headers').value,
   }, 'Pengaturan provider disimpan');
   busy(form, false);
 });

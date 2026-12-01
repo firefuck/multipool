@@ -373,6 +373,12 @@
                   <input id="pf-auth-name" class="mono" placeholder="x-api-key" spellcheck="false" maxlength="64" aria-label="Nama header / query param">
                 </div>
               </div>
+<label class="field">
+              <span>Header tambahan (opsional)</span>
+              <textarea id="pf-headers" rows="3" class="mono" spellcheck="false"
+                placeholder="Satu per baris, format Nama: nilai&#10;HTTP-Referer: https://app-saya.com&#10;X-Title: Aplikasi Saya&#10;api-version: 2024-10-21"></textarea>
+              <div class="hint">Dikirim ke provider di setiap request (termasuk ambil daftar model). Header dari klien dengan nama sama tetap menang; key upstream diatur lewat Auth.</div>
+          </label>
               <label class="field">
                 <span>Routing Mode</span>
                 <select id="pf-routing">
@@ -669,6 +675,12 @@
               <option value="no_rotate">No-Rotate</option>
               <option value="round_robin">Round-Robin</option>
             </select>
+          </label>
+<label class="field span-2">
+            <span>Header tambahan (opsional)</span>
+            <textarea id="pn-headers" rows="3" class="mono" spellcheck="false"
+              placeholder="Satu per baris, format Nama: nilai&#10;HTTP-Referer: https://app-saya.com&#10;X-Title: Aplikasi Saya&#10;api-version: 2024-10-21"></textarea>
+            <div class="hint">Dikirim ke provider di setiap request (termasuk ambil daftar model). Header dari klien dengan nama sama tetap menang; key upstream diatur lewat Auth.</div>
           </label>
           <label class="field span-2">
             <span>Pola Model untuk Auto-Routing (opsional)</span>

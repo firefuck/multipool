@@ -133,6 +133,22 @@ Untuk API yang **resmi** menerima token OAuth2 — mis. **Google Vertex AI / Gem
 
 Gateway menyimpan refresh token, membuat access token sebelum kedaluwarsa, dan sekali lagi bila upstream membalas 401. Akun OAuth ikut rotasi, failover, affinity, dan statistik seperti API key biasa. Tidak ada preset yang meminjam client ID aplikasi lain untuk memakai kuota langganan konsumen.
 
+## 🧷 Provider Custom & Header Tambahan
+
+Provider apa pun bisa ditambahkan lewat preset **Custom…** (tab Provider → **+ Baru**): isi slug, nama, base URL, format API (`openai` / `anthropic` / `gemini` / `generic`), dan cara kirim key (Bearer, header custom, atau query param).
+
+Kalau provider butuh **header tetap** di setiap request (mis. `HTTP-Referer`/`X-Title` untuk OpenRouter, `api-version` untuk Azure, `X-Org-Id`, tenant ID), isi kolom **Header tambahan** — satu per baris, format `Nama: nilai`. Header ini ikut di semua request ke provider itu, termasuk saat mengambil daftar model.
+
+- Urutan prioritas: default format < **header tambahan** < header dari klien (mis. `X-Title`, `anthropic-version`) < header key upstream.
+- Ditolak: header yang dipakai untuk key provider itu, header yang diatur gateway (`Host`, `Content-Length`, `Content-Type`, `Connection`, `Transfer-Encoding`, dll.), nilai berisi baris baru, lebih dari 20 header.
+
+```bash
+curl https://domain-anda/admin/api/pools -H "Authorization: Bearer mtpa_..." -H "Content-Type: application/json" \
+  -d '{"slug":"kantor","base_url":"https://llm.kantor.co.id/v1","api_format":"openai",
+       "auth_style":"header","auth_name":"x-api-key",
+       "extra_headers":{"X-Org-Id":"org-123","api-version":"2024-10-21"}}'
+```
+
 ## ✨ Fitur
 
 - 🔄 **Rotasi & failover otomatis** — key kena 429/409/402/5xx langsung di-cooldown dan request dicoba ke key berikutnya; 401/403 menandai key `dead` (revive manual dari dashboard).

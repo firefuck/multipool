@@ -99,6 +99,12 @@ Auth: cookie `mtp_admin` (dashboard) **atau** `Authorization: Bearer mtpa_...` (
   - Redirect URI = `PUBLIC_URL` atau `{protocol}://{host}` request + `/admin/oauth/callback`.
 - **TUI** `tools/tui.mjs` (node builtins saja): `MTP_URL`, `MTP_TOKEN` (mtpa_), `--pool`, `--errors`, `--history`, `--plain`.
 
+## Header tambahan per provider
+- Kolom `pools.extra_headers` (JSON objek, default `{}`); `GET /admin/api/pools*` → `extra_headers: {"Nama": "nilai"}`.
+- `POST`/`PATCH /admin/api/pools` menerima `extra_headers` sebagai objek atau teks `Nama: nilai` per baris (baris kosong & `#komentar` diabaikan; `""`/`{}` = hapus semua; tidak dikirim = tetap).
+- Validasi: nama token HTTP (maks 64), maks 20 header, nilai ≤ 2000 karakter tanpa CR/LF/NUL, tanpa duplikat (case-insensitive); ditolak: `host`, `content-length`, `transfer-encoding`, `connection`, `upgrade`, `te`, `trailer`, `keep-alive`, `proxy-authorization`, `proxy-connection`, `content-type`, `accept-encoding`, `expect`, dan header key provider itu (`authorization` untuk bearer, `auth_name` untuk header). Divalidasi ulang setiap PATCH (ganti auth ke header yang bentrok → 400).
+- Dikirim di setiap request upstream dan saat refresh daftar model. Prioritas: default format < extra_headers < header klien yang diteruskan < header key.
+
 ## Migrasi dari v1
 Database v2.0 → v2.1: kolom `api_format` (default `openai`) & `auth_name` ditambah; `auth_style = 'x-api-key'` → `header` + `x-api-key`.
 
