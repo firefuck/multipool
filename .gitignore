@@ -5,4 +5,3 @@ data/
 *.db-wal
 *.db-shm
 .git/
-target/

@@ -3,12 +3,14 @@
 #
 # Langkah install (jalankan sebagai root / sudo):
 #
-#   # 1) Build binary (di mesin mana pun dengan Rust >= 1.80), atau ambil dari image Docker:
-#   cargo build --release      # hasil: target/release/multipool
+#   # 1) Install Node.js >= 20 (NodeSource) — lewati kalau sudah ada:
+#   curl -fsSL https://deb.nodesource.com/setup_20.x | bash - \
+#     && apt-get install -y nodejs
 #
-#   # 2) Pasang binary + folder kerja:
-#   install -m 755 target/release/multipool /usr/local/bin/multipool
-#   mkdir -p /opt/multipool && cp .env.example /opt/multipool/.env
+#   # 2) Taruh kode di /opt/multipool lalu install dependency:
+#   mkdir -p /opt/multipool
+#   rsync -a ./ /opt/multipool/          # atau: git clone <repo> /opt/multipool
+#   cd /opt/multipool && npm install --omit=dev
 #
 #   # 3) Buat user khusus non-login + folder data:
 #   useradd --system --home /opt/multipool --shell /usr/sbin/nologin multipool
@@ -16,8 +18,8 @@
 #   chown -R multipool:multipool /opt/multipool
 #
 #   # 4) File environment — WAJIB ganti ADMIN_PASSWORD!
-#   nano /opt/multipool/.env
-#   chown multipool:multipool /opt/multipool/.env && chmod 600 /opt/multipool/.env
+#   cp .env.example .env && nano .env
+#   chown multipool:multipool .env && chmod 600 .env
 #
 #   # 5) Pasang unit ini lalu aktifkan:
 #   cp deploy/multipool.service /etc/systemd/system/multipool.service
@@ -28,7 +30,8 @@
 #   systemctl status multipool
 #   journalctl -u multipool -f
 #
-# Pantau dari terminal server: MTP_URL=http://127.0.0.1:3600 MTP_TOKEN=mtpa_... multipool tui
+# Catatan: kalau binary node bukan di /usr/bin/node (mis. install via nvm),
+# sesuaikan ExecStart di bawah dengan hasil `which node`.
 # Untuk HTTPS di depan service ini, lihat deploy/Caddyfile.
 # =============================================================================
 
@@ -43,11 +46,11 @@ User=multipool
 Group=multipool
 WorkingDirectory=/opt/multipool
 EnvironmentFile=/opt/multipool/.env
-ExecStart=/usr/local/bin/multipool
+ExecStart=/usr/bin/node server.js
 Restart=always
 RestartSec=3
 
-# Hardening ringan
+# Hardening ringan (aman untuk service Node biasa)
 NoNewPrivileges=true
 PrivateTmp=true
 ProtectHome=true
