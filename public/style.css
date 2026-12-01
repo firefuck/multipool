@@ -1,4 +1,4 @@
-/* zro-pool admin dashboard — dark theme, zero dependency */
+/* multipool admin dashboard — dark theme, zero dependency */
 
 :root {
   --bg: #0a0e16;
@@ -739,3 +739,4 @@ kbd { font: 12px ui-monospace, SFMono-Regular, Menlo, monospace; background: var
 .subnav::-webkit-scrollbar { display: none; }
 .subnav .seg-btn { flex: 0 0 auto; }
 .cmd pre { white-space: pre-wrap; word-break: break-all; }
+.pool-grid-empty { grid-column: 1 / -1; text-align: center; }

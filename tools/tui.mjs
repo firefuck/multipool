@@ -1,8 +1,8 @@
 #!/usr/bin/env node
-// zro-pool TUI — live provider stats + request log in your terminal. Zero dependencies.
+// multipool TUI — live provider stats + request log in your terminal. Zero dependencies.
 //
-//   ZRP_URL=https://pool.example.com ZRP_TOKEN=zra_... node tools/tui.mjs
-//   node tools/tui.mjs --url http://127.0.0.1:3600 --token zra_... [--pool zro] [--errors] [--plain]
+//   MTP_URL=https://pool.example.com MTP_TOKEN=mtpa_... node tools/tui.mjs
+//   node tools/tui.mjs --url http://127.0.0.1:3600 --token mtpa_... [--pool zro] [--errors] [--plain]
 //
 // Keys: q quit · p next provider · e errors only · space pause · c clear · ↑/↓ PgUp/PgDn scroll · r reconnect
 // --plain (or when stdout is not a TTY): one line per request, good for `| grep` or `> file.log`.
@@ -14,14 +14,14 @@ const opt = (name, fallback) => {
   return i >= 0 && args[i + 1] && !args[i + 1].startsWith('--') ? args[i + 1] : fallback;
 };
 if (flag('help') || flag('h')) {
-  console.log(`zro-pool TUI
+  console.log(`multipool TUI
 
 Pemakaian:
-  ZRP_URL=<url gateway> ZRP_TOKEN=<token admin zra_...> node tools/tui.mjs [opsi]
+  MTP_URL=<url gateway> MTP_TOKEN=<token admin mtpa_...> node tools/tui.mjs [opsi]
 
 Opsi:
-  --url <url>       URL gateway (default: $ZRP_URL atau http://127.0.0.1:3600)
-  --token <zra_..>  token admin REST API (default: $ZRP_TOKEN) — buat di Setting → API & Token
+  --url <url>       URL gateway (default: $MTP_URL atau http://127.0.0.1:3600)
+  --token <mtpa_..>  token admin REST API (default: $MTP_TOKEN) — buat di Setting → API & Token
   --pool <slug>     filter awal per provider
   --errors          hanya tampilkan request gagal
   --history <n>     jumlah log awal yang dimuat (default 200)
@@ -31,14 +31,14 @@ Tombol: q keluar · p ganti provider · e hanya error · spasi jeda · c bersihk
   process.exit(0);
 }
 
-const BASE = String(opt('url', process.env.ZRP_URL || 'http://127.0.0.1:3600')).replace(/\/+$/, '');
-const TOKEN = opt('token', process.env.ZRP_TOKEN || '');
+const BASE = String(opt('url', process.env.MTP_URL || process.env.ZRP_URL || 'http://127.0.0.1:3600')).replace(/\/+$/, '');
+const TOKEN = opt('token', process.env.MTP_TOKEN || process.env.ZRP_TOKEN || '');
 const PLAIN = flag('plain') || !process.stdout.isTTY;
 const COLOR = !PLAIN && !process.env.NO_COLOR;
 const HISTORY = Math.min(500, Math.max(0, Number(opt('history', 200)) || 0));
 
-if (!TOKEN.startsWith('zra_')) {
-  console.error('Token admin wajib: set ZRP_TOKEN=zra_... atau --token zra_... (buat di dashboard: Setting → API & Token).');
+if (!TOKEN.startsWith('mtpa_') && !TOKEN.startsWith('zra_')) {
+  console.error('Token admin wajib: set MTP_TOKEN=mtpa_... atau --token mtpa_... (buat di dashboard: Setting → API & Token).');
   process.exit(2);
 }
 
@@ -124,7 +124,7 @@ function render() {
   const H = process.stdout.rows || 30;
   const lines = [];
   const live = state.conn === 'live' ? c.green('● live') : c.yellow(`● ${state.conn}`);
-  lines.push(c.inv(fit(` ZRO POOL  ${BASE}`, W - 22)) + ' ' + live + '  ' + c.dim(hhmmss(Date.now())));
+  lines.push(c.inv(fit(` MULTIPOOL  ${BASE}`, W - 22)) + ' ' + live + '  ' + c.dim(hhmmss(Date.now())));
 
   // provider table
   const head = `${fit('PROVIDER', 14)} ${fit('FORMAT', 9)} ${fit('KEY a/c/d', 10)} ${fit('LIVE', 7)} ${fit('REQ 24J', 8, true)} ${fit('ERR', 5, true)} ${fit('CACHE', 6, true)} ${fit('TOKEN', 8, true)}`;
@@ -169,7 +169,7 @@ function render() {
 // ---- data ------------------------------------------------------------------------------
 async function getJson(path) {
   const res = await fetch(BASE + path, { headers, signal: AbortSignal.timeout(10_000) });
-  if (res.status === 401) throw new Error('401: token admin ditolak (cek ZRP_TOKEN)');
+  if (res.status === 401) throw new Error('401: token admin ditolak (cek MTP_TOKEN)');
   if (!res.ok) throw new Error(`${path}: HTTP ${res.status}`);
   return res.json();
 }
@@ -206,7 +206,7 @@ async function stream() {
     streamAbort = new AbortController();
     try {
       const res = await fetch(`${BASE}/admin/api/logs/stream`, { headers: { ...headers, accept: 'text/event-stream' }, signal: streamAbort.signal });
-      if (res.status === 401) throw new Error('401: token admin ditolak (cek ZRP_TOKEN)');
+      if (res.status === 401) throw new Error('401: token admin ditolak (cek MTP_TOKEN)');
       if (!res.ok || !res.body) throw new Error(`stream HTTP ${res.status}`);
       state.conn = 'live';
       state.lastError = '';

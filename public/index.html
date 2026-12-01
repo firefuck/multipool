@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="robots" content="noindex">
-<title>Zro Pool — Dashboard Admin</title>
+<title>Multipool</title>
 <link rel="stylesheet" href="/admin/style.css">
 <script src="/admin/app.js" defer></script>
 </head>
@@ -13,7 +13,7 @@
 <!-- ======== Login ======== -->
 <div id="view-login" class="login-wrap hidden">
   <form id="login-form" class="login-card" novalidate>
-    <div class="brand">ZRO&nbsp;POOL</div>
+    <div class="brand">MULTIPOOL</div>
     <p class="login-sub">Masuk ke dashboard admin gateway</p>
     <label class="field">
       <span>User</span>
@@ -33,7 +33,7 @@
 <div id="view-app" class="hidden">
   <header class="topbar">
     <div class="topbar-inner">
-      <div class="brand small">ZRO&nbsp;POOL</div>
+      <div class="brand small">MULTIPOOL</div>
       <nav id="nav" class="nav" aria-label="Navigasi dashboard">
         <button class="nav-btn" type="button" data-action="nav" data-section="ringkasan">Dashboard</button>
         <button class="nav-btn" type="button" data-action="nav" data-section="pools">Provider</button>
@@ -53,11 +53,11 @@
       <button type="button" class="seg-btn" data-action="nav" data-section="api">API &amp; Token</button>
     </div>
 
-    <!-- ===== Ringkasan (semua pool) ===== -->
+    <!-- ===== Dashboard (semua provider) ===== -->
     <section class="section" data-name="ringkasan">
       <div class="stat-grid">
         <div class="card stat">
-          <div class="stat-label">Requests 24 jam · semua pool</div>
+          <div class="stat-label">Requests 24 jam · semua provider</div>
           <div class="stat-value" id="stat-req">–</div>
           <div class="stat-sub" id="stat-req-sub"></div>
         </div>
@@ -98,7 +98,7 @@
 
       <div class="grid-2">
         <div class="card">
-          <div class="card-title">Requests per Jam (24 jam, semua pool)</div>
+          <div class="card-title">Requests per Jam (24 jam, semua provider)</div>
           <canvas id="chart" class="chart" height="240" role="img" aria-label="Grafik batang requests per jam"></canvas>
         </div>
         <div class="card">
@@ -407,7 +407,7 @@
                   <div class="hint">Mode Cache-Affinity: daripada pindah ke key lain (cache hilang), tunggu sebentar key yang dipin. 0 = langsung pindah.</div>
                 </label>
               </fieldset>
-              <button class="btn primary self-start" type="submit">Simpan Pengaturan Pool</button>
+              <button class="btn primary self-start" type="submit">Simpan Pengaturan Provider</button>
             </form>
                 </div>
                 <div class="card">
@@ -447,7 +447,7 @@
               <div class="row-gap"><button class="btn small primary" type="button" data-action="term-token">Buat token TUI</button>
                 <span class="muted small" id="term-token-hint">token disisipkan ke perintah di bawah</span></div>
             </li>
-            <li>Jalankan di server (folder zro-pool):
+            <li>Jalankan di server (folder multipool):
               <div class="cmd"><pre id="cmd-tui" class="curl mono"></pre><button class="btn tiny" type="button" data-action="copy" data-target="cmd-tui">Salin</button></div>
             </li>
             <li>Lewat Docker:
@@ -506,12 +506,12 @@
         <div class="card-title">Buat Gateway Key Baru</div>
         <form id="gw-create-form" class="inline-form">
           <input id="gw-name" placeholder="Nama (mis. laptop, produksi)" maxlength="100">
-          <select id="gw-scope" class="scope-select" aria-label="Akses pool"></select>
+          <select id="gw-scope" class="scope-select" aria-label="Akses provider"></select>
           <button class="btn primary" type="submit">Buat Key</button>
         </form>
         <div class="hint">
-          <b>Semua pool (master)</b>: bisa akses semua pool lewat <span class="mono">/v1</span> (auto-routing by model) atau <span class="mono">/p/{slug}/v1</span>.
-          <b>Satu pool</b>: hanya bisa akses pool itu.
+          <b>Semua provider (master)</b>: bisa akses semua provider lewat <span class="mono">/v1</span> (auto-routing by model) atau <span class="mono">/p/{slug}/v1</span>.
+          <b>Satu provider</b>: hanya bisa akses provider itu.
         </div>
       </div>
       <div class="card">
@@ -558,7 +558,7 @@
             <button class="btn tiny" type="button" data-action="copy" data-target="tok-new-code">Salin</button></div>
         </div>
         <div id="tok-list" class="gw-list"></div>
-        <div class="hint">Pakai sebagai <span class="mono">Authorization: Bearer zra_...</span> ke semua endpoint <span class="mono">/admin/api/*</span>.</div>
+        <div class="hint">Pakai sebagai <span class="mono">Authorization: Bearer mtpa_...</span> ke semua endpoint <span class="mono">/admin/api/*</span>.</div>
       </div>
 
       <div class="card">
@@ -579,12 +579,12 @@
     <!-- ===== Pengaturan ===== -->
     <section class="section" data-name="settings" hidden>
       <div class="card">
-        <div class="card-title">Pool Default</div>
+        <div class="card-title">Provider Default</div>
         <form id="settings-form" class="form-col">
           <label class="field">
-            <span>Pool default untuk master key</span>
+            <span>Provider default untuk master key</span>
             <select id="set-default-pool"></select>
-            <div class="hint">Dipakai master key di <span class="mono">/v1</span> kalau model tidak cocok dengan prefix, pola, atau daftar model pool manapun.</div>
+            <div class="hint">Dipakai master key di <span class="mono">/v1</span> kalau model tidak cocok dengan prefix, pola, atau daftar model provider manapun.</div>
           </label>
           <button class="btn primary self-start" type="submit">Simpan</button>
         </form>
@@ -673,11 +673,11 @@
           <label class="field span-2">
             <span>Pola Model untuk Auto-Routing (opsional)</span>
             <input id="pn-patterns" class="mono" placeholder="mis. glm-*, llama-*" spellcheck="false">
-            <div class="hint">Master key di <span class="mono">/v1</span> akan mengarahkan model yang cocok ke pool ini.</div>
+            <div class="hint">Master key di <span class="mono">/v1</span> akan mengarahkan model yang cocok ke provider ini.</div>
           </label>
           <div id="pn-err" class="form-error hidden span-2"></div>
           <div class="span-2 row-gap">
-            <button class="btn primary" type="submit">Buat Pool</button>
+            <button class="btn primary" type="submit">Buat Provider</button>
             <button class="btn" type="button" data-action="drawer-close">Batal</button>
           </div>
         </form>

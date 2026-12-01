@@ -360,7 +360,7 @@ export function registerAdminRoutes(app) {
     });
   }
 
-  // every /admin/api/* route except login/logout requires an admin (cookie or zra_ token)
+  // every /admin/api/* route except login/logout requires an admin (cookie or mtpa_ token)
   const OPEN = new Set(['/admin/api/login', '/admin/api/logout']);
   app.addHook('preHandler', async (request, reply) => {
     const path = request.url.split('?')[0];
@@ -580,7 +580,7 @@ export function registerAdminRoutes(app) {
     const s = parsePoolScope(b.pool_id ?? null, reply);
     if (!s) return reply;
     const name = String(b.name || '').slice(0, 100);
-    const key = `zrp_${randomBytes(24).toString('hex')}`;
+    const key = `mtp_${randomBytes(24).toString('hex')}`;
     const r = stmt.insertGateway.run(key, name, s.scope, Date.now());
     return { id: Number(r.lastInsertRowid), key, pool_id: s.scope };
   });
@@ -761,10 +761,10 @@ export function registerAdminRoutes(app) {
     const safe = String(message).replace(/[&<>"']/g, (ch) => `&#${ch.charCodeAt(0)};`);
     reply.code(ok ? 200 : 400).type('text/html; charset=utf-8').header('cache-control', 'no-store');
     return `<!doctype html><html lang="id"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>OAuth — Zro Pool</title><style>body{font:15px system-ui,sans-serif;background:#0a0e16;color:#e6eaf2;display:grid;place-items:center;min-height:100vh;margin:0;padding:16px}
+<title>OAuth — multipool</title><style>body{font:15px system-ui,sans-serif;background:#0a0e16;color:#e6eaf2;display:grid;place-items:center;min-height:100vh;margin:0;padding:16px}
 .c{max-width:440px;background:#121a2a;border:1px solid #1f2a3c;border-radius:12px;padding:22px}.t{font-weight:700;color:${ok ? '#4ade80' : '#fca5a5'};margin-bottom:8px}a{color:#93b8ff}</style></head>
 <body><div class="c"><div class="t">${ok ? 'Berhasil' : 'Gagal'}</div><div>${safe}</div><p><a href="/admin">Kembali ke dashboard</a></p></div>
-<script>try{window.opener&&window.opener.postMessage({type:'zrp-oauth',ok:${ok}},location.origin);${ok ? 'setTimeout(function(){window.close()},1500);' : ''}}catch(e){}</script></body></html>`;
+<script>try{window.opener&&window.opener.postMessage({type:'mtp-oauth',ok:${ok}},location.origin);${ok ? 'setTimeout(function(){window.close()},1500);' : ''}}catch(e){}</script></body></html>`;
   });
 
   // ---- request logs (recent + live stream) --------------------------------------

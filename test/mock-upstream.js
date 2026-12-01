@@ -1,5 +1,5 @@
-// zro-pool — mock upstream (test/mock-upstream.js)
-// Standalone node:http server mimicking the zro /v1 API for e2e tests.
+// multipool — mock upstream (test/mock-upstream.js)
+// Standalone node:http server mimicking OpenAI-compatible and native provider APIs for e2e tests.
 // Behavior is selected by substring of the Bearer key, per SPEC.md section
 // "Mock upstream". Node builtins only, ESM, no dependencies.
 

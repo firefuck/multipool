@@ -1,4 +1,4 @@
-// zro-pool e2e test — spawns mock upstream + gateway, runs SPEC scenarios.
+// multipool e2e test — spawns mock upstream + gateway, runs SPEC scenarios.
 // Node builtins only. Exit 0 = all pass.
 import { spawn } from 'node:child_process';
 import { rmSync } from 'node:fs';
@@ -92,7 +92,7 @@ try {
     cookie = '';
     const ok = await api('/admin/api/login', { method: 'POST', body: { user: 'admin', password: 'admin' } });
     assert.equal(ok.status, 200);
-    assert.ok(cookie.startsWith('zrp_admin='));
+    assert.ok(cookie.startsWith('mtp_admin='));
   });
 
   let gwKey = '';
@@ -106,10 +106,10 @@ try {
     assert.equal(r.json.duplicates, 0);
   });
 
-  await step('3. buat gateway key (zrp_...)', async () => {
+  await step('3. buat gateway key (mtp_...)', async () => {
     const r = await api('/admin/api/gateway-keys', { method: 'POST', body: { name: 'e2e' } });
     assert.equal(r.status, 200);
-    assert.ok(r.json.key.startsWith('zrp_'));
+    assert.ok(r.json.key.startsWith('mtp_'));
     gwKey = r.json.key;
   });
 
@@ -261,7 +261,7 @@ try {
     const r = await chat(gwB, 'llama-4');
     assert.equal(r.status, 200, r.text);
     assert.equal(r.json.provider, 'b');
-    assert.equal(r.headers.get('x-zro-pool'), 'b');
+    assert.equal(r.headers.get('x-multipool'), 'b');
     assert.ok(r.json.choices[0].message.content.match(/-111|-222/));
     const viaPath = await chat(gwB, 'llama-4', '/p/b/v1/chat/completions');
     assert.equal(viaPath.json.provider, 'b');
@@ -311,20 +311,20 @@ try {
     assert.deepEqual(refreshed.json.models, ['llama-4', 'qwen-3']);
   });
 
-  await step('16. REST admin pakai token zra_ (tanpa cookie)', async () => {
+  await step('16. REST admin pakai token mtpa_ (tanpa cookie)', async () => {
     const t = await api('/admin/api/tokens', { method: 'POST', body: { name: 'bot' } });
-    assert.ok(t.json.token.startsWith('zra_'));
+    assert.ok(t.json.token.startsWith('mtpa_'));
     const ok = await api('/admin/api/pools', { auth: t.json.token, noCookie: true });
     assert.equal(ok.status, 200);
     assert.equal(ok.json.pools.length, 2);
     const add = await api(`/admin/api/pools/${poolB}/keys`, { method: 'POST', auth: t.json.token, noCookie: true, body: { keys: 'sk-b-333' } });
     assert.equal(add.json.added, 1);
-    const wrong = await api('/admin/api/pools', { auth: 'zra_salah', noCookie: true });
+    const wrong = await api('/admin/api/pools', { auth: 'mtpa_salah', noCookie: true });
     assert.equal(wrong.status, 401);
     const gwAsAdmin = await api('/admin/api/pools', { auth: gwKey, noCookie: true });
     assert.equal(gwAsAdmin.status, 401, 'gateway key tidak boleh jadi admin');
     const listed = (await api('/admin/api/tokens')).json.tokens;
-    assert.ok(listed.length === 1 && !('token_hash' in listed[0]) && listed[0].token_hint.startsWith('zra_'));
+    assert.ok(listed.length === 1 && !('token_hash' in listed[0]) && listed[0].token_hint.startsWith('mtpa_'));
     await api(`/admin/api/tokens/${t.json.id}`, { method: 'DELETE' });
     const revoked = await api('/admin/api/pools', { auth: t.json.token, noCookie: true });
     assert.equal(revoked.status, 401);
@@ -403,7 +403,7 @@ try {
       },
     });
     assert.equal(r.status, 200, r.text);
-    assert.equal(r.headers.get('x-zro-pool'), 'claude');
+    assert.equal(r.headers.get('x-multipool'), 'claude');
     assert.equal(r.json.object, 'chat.completion');
     assert.equal(r.json.choices[0].message.content, 'anthropic|claude-uji-1|sys=Kamu asisten|n=1|max=77|stop=XX|last=halo claude');
     assert.equal(r.json.choices[0].finish_reason, 'stop');
@@ -472,7 +472,7 @@ try {
       body: { model: 'gemini-uji-flash', max_tokens: 33, temperature: 0.5, messages: [{ role: 'system', content: 'S' }, { role: 'user', content: 'halo gem' }] },
     });
     assert.equal(r.status, 200, r.text);
-    assert.equal(r.headers.get('x-zro-pool'), 'gem');
+    assert.equal(r.headers.get('x-multipool'), 'gem');
     assert.equal(r.json.choices[0].message.content, 'gemini|gemini-uji-flash|sys=S|n=1|max=33|temp=0.5|last=halo gem');
     assert.equal(r.json.usage.prompt_tokens, 60);
     assert.equal(r.json.usage.prompt_tokens_details.cached_tokens, 30);
@@ -545,13 +545,13 @@ try {
     assert.match(amb.json.error.message, /b2\/llama-4, b3\/llama-4/);
     const pick = await chat(gwKey, 'b3/llama-4');
     assert.equal(pick.status, 200);
-    assert.equal(pick.headers.get('x-zro-pool'), 'b3');
+    assert.equal(pick.headers.get('x-multipool'), 'b3');
     assert.equal(pick.json.model, 'llama-4');
     const unique = await chat(gwKey, 'glm-5.3');
-    assert.equal(unique.headers.get('x-zro-pool'), 'zro', 'model unik tetap auto-routing');
+    assert.equal(unique.headers.get('x-multipool'), 'zro', 'model unik tetap auto-routing');
     await api(`/admin/api/pools/${ids.b2}`, { method: 'PATCH', body: { model_patterns: 'llama-*' } });
     const byPattern = await chat(gwKey, 'llama-4');
-    assert.equal(byPattern.headers.get('x-zro-pool'), 'b2', 'pola model memecah kebuntuan');
+    assert.equal(byPattern.headers.get('x-multipool'), 'b2', 'pola model memecah kebuntuan');
     await api(`/admin/api/pools/${ids.b3}`, { method: 'PATCH', body: { model_patterns: 'llama-4' } });
     assert.equal((await chat(gwKey, 'llama-4')).json.error.code, 'ambiguous_model', 'pola bentrok juga ambigu');
     const scoped = await chat(gwB, 'llama-4');
@@ -612,7 +612,7 @@ try {
     const conv = (extra) => ({ model: 'oc/qwen-3', messages: [{ role: 'system', content: 'sama' }, { role: 'user', content: 'awal' }, ...extra] });
     const a = await api('/v1/chat/completions', { method: 'POST', auth: gwKey, body: conv([]) });
     const b = await api('/v1/chat/completions', { method: 'POST', auth: gwKey, body: conv([{ role: 'assistant', content: 'x' }, { role: 'user', content: 'lanjut' }]) });
-    assert.match(a.json.prompt_cache_key, /^zrp-[0-9a-f]{32}$/);
+    assert.match(a.json.prompt_cache_key, /^mtp-[0-9a-f]{32}$/);
     assert.equal(a.json.prompt_cache_key, b.json.prompt_cache_key, 'percakapan sama → key sama');
     const other = await api('/v1/chat/completions', { method: 'POST', auth: gwKey, body: { model: 'oc/qwen-3', messages: [{ role: 'user', content: 'beda' }] } });
     assert.notEqual(other.json.prompt_cache_key, a.json.prompt_cache_key);

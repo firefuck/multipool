@@ -1,5 +1,5 @@
 # =============================================================================
-# Contoh Caddyfile — reverse proxy HTTPS untuk zro-pool.
+# Contoh Caddyfile — reverse proxy HTTPS untuk multipool.
 # Berlaku untuk deploy systemd maupun Docker (yang penting Caddy bisa
 # menjangkau 127.0.0.1:3600).
 #

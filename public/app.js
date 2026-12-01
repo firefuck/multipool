@@ -1,5 +1,5 @@
 'use strict';
-/* zro-pool admin dashboard (multi-pool) — vanilla JS, zero dependency, ES2022. UI: Bahasa Indonesia. */
+/* multipool admin dashboard (multi-pool) — vanilla JS, zero dependency, ES2022. UI: Bahasa Indonesia. */
 
 const $ = (sel, root = document) => root.querySelector(sel);
 const $$ = (sel, root = document) => [...root.querySelectorAll(sel)];
@@ -53,16 +53,16 @@ const ROUTING_DESC = {
 };
 
 const API_REF = [
-  ['GET', '/admin/api/pools', 'Daftar pool + statistik 24 jam & live'],
+  ['GET', '/admin/api/pools', 'Daftar provider (pool) + statistik 24 jam & live'],
   ['POST', '/admin/api/pools', 'Buat pool {slug, name, base_url, api_format: openai|anthropic|gemini|generic, auth_style: bearer|header|query, auth_name, routing_mode, queue_timeout_ms, failback, model_patterns, auto_cache, cache_key, sticky_wait_ms}'],
   ['GET', '/admin/api/pools/:id', 'Detail satu pool'],
-  ['PATCH', '/admin/api/pools/:id', 'Ubah pool (field sama seperti POST, + enabled)'],
-  ['DELETE', '/admin/api/pools/:id', 'Hapus pool beserta key-nya'],
+  ['PATCH', '/admin/api/pools/:id', 'Ubah provider (field sama seperti POST, + enabled)'],
+  ['DELETE', '/admin/api/pools/:id', 'Hapus provider beserta key-nya'],
   ['POST', '/admin/api/pools/:id/models/refresh', 'Ambil ulang daftar model dari upstream'],
   ['GET', '/admin/api/pools/:id/stats', 'Statistik satu pool'],
   ['GET', '/admin/api/pools/:id/keys', 'Key upstream di pool'],
   ['POST', '/admin/api/pools/:id/keys', 'Bulk add key {keys: "k1\\nk2", label}'],
-  ['GET', '/admin/api/keys?pool_id=', 'Semua key upstream (opsional filter pool)'],
+  ['GET', '/admin/api/keys?pool_id=', 'Semua key upstream (opsional filter provider)'],
   ['PATCH', '/admin/api/keys/:id', 'Ubah key {enabled, concurrency_limit, label}'],
   ['POST', '/admin/api/keys/:id/reset', 'Reset key ke aktif'],
   ['DELETE', '/admin/api/keys/:id', 'Hapus key'],
@@ -70,7 +70,7 @@ const API_REF = [
   ['POST', '/admin/api/gateway-keys', 'Buat gateway key {name, pool_id} — pool_id null = master'],
   ['PATCH', '/admin/api/gateway-keys/:id', 'Ubah {name, enabled, pool_id}'],
   ['DELETE', '/admin/api/gateway-keys/:id', 'Hapus gateway key'],
-  ['GET', '/admin/api/stats?pool_id=', 'Statistik gabungan (atau satu pool)'],
+  ['GET', '/admin/api/stats?pool_id=', 'Statistik gabungan (atau satu provider)'],
   ['GET', '/admin/api/usage?range=today|24h|7d|30d', 'Pemakaian per provider/model/gateway key + cache'],
   ['GET', '/admin/api/logs?limit=&pool_id=&errors=1', 'Log request terbaru'],
   ['GET', '/admin/api/logs/stream', 'Log live (Server-Sent Events)'],
@@ -320,7 +320,7 @@ function renderStats() {
   $('#stat-cache').textContent = fmtPct(s.cache_hit_rate_24h);
   $('#stat-cache-sub').textContent = `${fmtCompact(l.cached_tokens)} token dari cache`;
   $('#stat-keys').innerHTML = keyPills(live);
-  $('#stat-keys-sub').textContent = `${fmtInt(live.total_keys)} key di ${fmtInt(state.pools.length)} pool`
+  $('#stat-keys-sub').textContent = `${fmtInt(live.total_keys)} key di ${fmtInt(state.pools.length)} provider`
     + (live.paused_keys ? ` · ${fmtInt(live.paused_keys)} dijeda` : '');
   $('#stat-live').textContent = `${fmtInt(live.inflight)} / ${fmtInt(live.queued)}`;
 
@@ -343,9 +343,9 @@ function renderTopModels(el, list) {
 
 function renderPoolGrid() {
   const wrap = $('#pool-grid');
-  $('#pool-count').textContent = `${state.pools.length} pool`;
+  $('#pool-count').textContent = `${state.pools.length} provider`;
   if (!state.pools.length) {
-    wrap.innerHTML = '<div class="empty">Belum ada pool. Klik <b>+ Pool Baru</b> untuk mulai.</div>';
+    wrap.innerHTML = '<div class="empty pool-grid-empty">Belum ada provider. Klik <b>+ Provider Baru</b> untuk mulai.</div>';
     return;
   }
   wrap.innerHTML = state.pools.map((p) => {
@@ -388,7 +388,7 @@ function drawChart(canvas, hourly) {
   const iw = w - padL - padR;
   const ih = h - padT - padB;
   const vals = hourly.map((b) => Number(b.requests) || 0);
-  const max = Math.max(1, ...vals);
+  const max = niceMax(Math.max(0, ...vals)); // ≥ 4 → ticks are whole numbers
   const steps = 4;
 
   ctx.font = CHART_FONT;
@@ -439,8 +439,8 @@ function drawChart(canvas, hourly) {
 
 const SERIES_SLOTS = 8;
 state.usage = null;
-state.usageRange = store.get('zrp_usage_range') || '24h';
-state.usageMetric = store.get('zrp_usage_metric') || 'requests';
+state.usageRange = store.get('mtp_usage_range') || '24h';
+state.usageMetric = store.get('mtp_usage_metric') || 'requests';
 state.usageModelPool = '';
 
 /** Color follows the provider, never its rank: live pools take slots by id, the rest fold to "Lainnya". */
@@ -1039,7 +1039,7 @@ function fillPoolSelects() {
     el.innerHTML = html;
     el.value = [...el.options].some((o) => o.value === v) ? v : fallback;
   };
-  keep($('#gw-scope'), `<option value="">Semua pool (master)</option>${opts}`, '');
+  keep($('#gw-scope'), `<option value="">Semua provider (master)</option>${opts}`, '');
   keep($('#set-default-pool'), `<option value="">— tidak ada —</option>${opts}`, String(state.settings?.default_pool_id ?? ''));
   keep($('#term-pool'), `<option value="">Semua provider</option>${state.pools.map((p) => `<option value="${p.slug}">${esc(p.name)}</option>`).join('')}`, '');
   keep($('#ep-pool-select'),
@@ -1049,7 +1049,7 @@ function fillPoolSelects() {
 
 function renderPoolSection(fetchDetail = false) {
   if (state.selectedPoolId == null || !poolById(state.selectedPoolId)) {
-    const saved = Number(store.get('zrp_pool'));
+    const saved = Number(store.get('mtp_pool'));
     state.selectedPoolId = poolById(saved) ? saved : state.pools[0]?.id ?? null;
   }
   renderPoolTabs();
@@ -1063,7 +1063,7 @@ function renderPoolSection(fetchDetail = false) {
   if (fetchDetail) loadPoolDetail();
 }
 
-state.pdSub = store.get('zrp_pd_sub') || 'ringkasan';
+state.pdSub = store.get('mtp_pd_sub') || 'ringkasan';
 function showPdSub(sub) {
   state.pdSub = sub;
   $$('#pd-subnav .seg-btn').forEach((b) => b.classList.toggle('active', b.dataset.sub === sub));
@@ -1077,7 +1077,7 @@ function selectPool(id) {
     return;
   }
   state.selectedPoolId = Number(id);
-  store.set('zrp_pool', String(id));
+  store.set('mtp_pool', String(id));
   state.keys = [];
   state.poolStats = null;
   $('#keys-tbody').innerHTML = '<tr><td colspan="8" class="empty">Memuat…</td></tr>';
@@ -1461,7 +1461,7 @@ function syncConnect() {
 }
 
 window.addEventListener('message', (ev) => {
-  if (ev.origin !== window.location.origin || ev.data?.type !== 'zrp-oauth') return;
+  if (ev.origin !== window.location.origin || ev.data?.type !== 'mtp-oauth') return;
   toast(ev.data.ok ? 'Akun OAuth terhubung' : 'Login OAuth gagal — lihat jendela login', ev.data.ok ? 'ok' : 'err');
   if (ev.data.ok) closeDrawer();
   if (state.section === 'oauth') loadOAuth();
@@ -1547,10 +1547,10 @@ function termStop() {
 
 function renderTermCmds() {
   const o = window.location.origin;
-  const tok = state.termToken || 'zra_TOKEN_ANDA';
-  $('#cmd-tui').textContent = `ZRP_URL=${o} ZRP_TOKEN=${tok} node tools/tui.mjs`;
-  $('#cmd-docker').textContent = `docker compose exec -e ZRP_URL=http://127.0.0.1:3600 -e ZRP_TOKEN=${tok} zro-pool node tools/tui.mjs`;
-  $('#cmd-plain').textContent = `ZRP_URL=${o} ZRP_TOKEN=${tok} node tools/tui.mjs --plain --errors | tee error.log`;
+  const tok = state.termToken || 'mtpa_TOKEN_ANDA';
+  $('#cmd-tui').textContent = `MTP_URL=${o} MTP_TOKEN=${tok} node tools/tui.mjs`;
+  $('#cmd-docker').textContent = `docker compose exec -e MTP_URL=http://127.0.0.1:3600 -e MTP_TOKEN=${tok} multipool node tools/tui.mjs`;
+  $('#cmd-plain').textContent = `MTP_URL=${o} MTP_TOKEN=${tok} node tools/tui.mjs --plain --errors | tee error.log`;
   $('#cmd-curl').textContent = `curl -N ${o}/admin/api/logs/stream \\\n  -H "Authorization: Bearer ${tok}"`;
   $('#term-token-hint').textContent = state.termToken ? 'token baru sudah disisipkan — salin sekarang, tidak ditampilkan lagi' : 'token disisipkan ke perintah di bawah';
 }
@@ -1580,7 +1580,7 @@ function renderGateway() {
     wrap.innerHTML = '<div class="empty">Belum ada gateway key. Buat lewat form di atas.</div>';
     return;
   }
-  const poolOpts = (cur) => `<option value="" ${cur == null ? 'selected' : ''}>Semua pool (master)</option>`
+  const poolOpts = (cur) => `<option value="" ${cur == null ? 'selected' : ''}>Semua provider (master)</option>`
     + state.pools.map((p) => `<option value="${p.id}" ${cur === p.id ? 'selected' : ''}>${esc(p.name)} (/${esc(p.slug)})</option>`).join('');
   wrap.innerHTML = state.gatewayKeys.map((k) => `
     <div class="gw-item ${k.enabled ? '' : 'disabled'}" data-id="${k.id}">
@@ -1661,19 +1661,19 @@ function renderEndpoint() {
   } else if (target) {
     model = target.models?.[0] ?? model;
     hint = key.pool_id != null && key.pool_id !== target.id
-      ? `⚠️ Key ini hanya untuk pool "${key.pool_slug}" — request ke pool "${target.slug}" akan ditolak 403.`
-      : `Semua request ke Base URL ini masuk ke pool "${target.name}".`;
+      ? `⚠️ Key ini hanya untuk provider "${key.pool_slug}" — request ke provider "${target.slug}" akan ditolak 403.`
+      : `Semua request ke Base URL ini masuk ke provider "${target.name}".`;
   } else if (key.pool_id != null) {
     const kp = poolById(key.pool_id);
     model = kp?.models?.[0] ?? model;
-    hint = `Key ini khusus pool "${key.pool_slug}": semua request di /v1 otomatis masuk ke pool itu.`;
+    hint = `Key ini khusus provider "${key.pool_slug}": semua request di /v1 otomatis masuk ke provider itu.`;
   } else {
     const p0 = state.pools.find((p) => p.models?.length) || state.pools[0];
     if (p0) model = `${p0.slug}/${p0.models?.[0] ?? 'NAMA-MODEL'}`;
-    hint = 'Master key: pool dipilih otomatis dari model — prefix "slug/model", pola model pool, daftar model pool, lalu pool default. GET /v1/models menampilkan gabungan semua pool.';
+    hint = 'Master key: provider dipilih otomatis dari model — prefix "slug/model", pola model, daftar model provider, lalu provider default. GET /v1/models menampilkan gabungan semua provider.';
   }
   $('#ep-hint').textContent = hint;
-  $('#ep-curl').textContent = curlExample(base, key ? key.key : 'zrp_GANTI_DENGAN_GATEWAY_KEY', model);
+  $('#ep-curl').textContent = curlExample(base, key ? key.key : 'mtp_GANTI_DENGAN_GATEWAY_KEY', model);
 }
 
 async function loadTokens() {
@@ -1705,11 +1705,11 @@ function renderTokens() {
     <td class="mono small">${esc(m)}</td><td class="mono small">${esc(p)}</td><td class="small">${esc(d)}</td></tr>`).join('');
   const o = window.location.origin;
   $('#api-ref-curl').textContent =
-    `# daftar semua pool\ncurl ${o}/admin/api/pools -H "Authorization: Bearer zra_..."\n\n` +
-    `# buat pool baru\ncurl ${o}/admin/api/pools -H "Authorization: Bearer zra_..." \\\n` +
+    `# daftar semua pool\ncurl ${o}/admin/api/pools -H "Authorization: Bearer mtpa_..."\n\n` +
+    `# buat provider baru\ncurl ${o}/admin/api/pools -H "Authorization: Bearer mtpa_..." \\\n` +
     `  -H "Content-Type: application/json" \\\n` +
     `  -d '{"slug":"openrouter","name":"OpenRouter","base_url":"https://openrouter.ai/api/v1"}'\n\n` +
-    `# tambah key ke pool id 2\ncurl ${o}/admin/api/pools/2/keys -H "Authorization: Bearer zra_..." \\\n` +
+    `# tambah key ke provider id 2\ncurl ${o}/admin/api/pools/2/keys -H "Authorization: Bearer mtpa_..." \\\n` +
     `  -H "Content-Type: application/json" -d '{"keys":"sk-or-1\\nsk-or-2"}'`;
 }
 
@@ -1753,13 +1753,13 @@ document.addEventListener('click', (ev) => {
       break;
     case 'usage-range':
       state.usageRange = btn.dataset.range;
-      store.set('zrp_usage_range', state.usageRange);
+      store.set('mtp_usage_range', state.usageRange);
       renderUsage();
       loadUsage();
       break;
     case 'usage-metric':
       state.usageMetric = btn.dataset.metric;
-      store.set('zrp_usage_metric', state.usageMetric);
+      store.set('mtp_usage_metric', state.usageMetric);
       renderUsage();
       break;
     case 'usage-csv':
@@ -1778,7 +1778,7 @@ document.addEventListener('click', (ev) => {
       closeDrawer();
       break;
     case 'pd-sub':
-      store.set('zrp_pd_sub', btn.dataset.sub);
+      store.set('mtp_pd_sub', btn.dataset.sub);
       showPdSub(btn.dataset.sub);
       break;
     case 'open-pool-settings':
@@ -2065,7 +2065,7 @@ $('#pool-form').addEventListener('submit', async (ev) => {
     cache_key: $('#pf-cache-key').checked,
     sticky_wait_ms: Math.round(Math.max(0, Math.min(30, Number($('#pf-sticky').value) || 0)) * 1000),
     model_patterns: $('#pf-patterns').value,
-  }, 'Pengaturan pool disimpan');
+  }, 'Pengaturan provider disimpan');
   busy(form, false);
 });
 
@@ -2141,7 +2141,7 @@ $('#ocon-form').addEventListener('submit', async (ev) => {
   try {
     if (c.grant_type === 'authorization_code') {
       const r = await api(`/oauth/clients/${cid}/authorize`, { method: 'POST', body });
-      const w = window.open(r.url, 'zrp-oauth', 'width=520,height=720');
+      const w = window.open(r.url, 'mtp-oauth', 'width=520,height=720');
       const hint = $('#ocon-hint');
       if (!w) {
         hint.innerHTML = `Pop-up diblokir browser. <a href="${esc(r.url)}" target="_blank" rel="noopener">Buka halaman login</a>, lalu kembali ke sini.`;

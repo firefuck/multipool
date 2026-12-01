@@ -41,7 +41,7 @@ setInterval(() => {
 
 try {
   await app.listen({ port: PORT, host: '0.0.0.0' });
-  app.log.info(`zro-pool listening on :${PORT} (dashboard: /admin, api: /v1 & /p/{slug}/v1)`);
+  app.log.info(`multipool listening on :${PORT} (dashboard: /admin, api: /v1 & /p/{slug}/v1)`);
 } catch (err) {
   app.log.error(err);
   process.exit(1);

@@ -1,5 +1,5 @@
 {
-  "name": "zro-pool",
+  "name": "multipool",
   "version": "2.3.0",
   "description": "Multi-pool API key gateway: many OpenAI-compatible providers, each with its own key pool, one dashboard + REST API",
   "type": "module",

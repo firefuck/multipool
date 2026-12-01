@@ -23,7 +23,7 @@ RUN npm install --omit=dev && npm cache clean --force
 ###############################################################################
 FROM node:20-bookworm-slim
 ENV NODE_ENV=production \
-    DB_PATH=/data/zro-pool.db
+    DB_PATH=/data/multipool.db
 WORKDIR /app
 
 COPY --from=deps /app/node_modules ./node_modules
