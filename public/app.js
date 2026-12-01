@@ -249,6 +249,7 @@ function setSection(name, fetch = true) {
   $$('.section').forEach((s) => { s.hidden = s.dataset.name !== name; });
   if (!state.user || !fetch) return;
   if (name === 'ringkasan') refreshOverview();
+  else if (name === 'usage') { renderUsage(); loadUsage(); }
   else if (name === 'pools') loadPools().then(() => renderPoolSection(true));
   else if (name === 'gateway') loadGateway();
   else if (name === 'api') { loadGateway(); loadTokens(); }
@@ -417,6 +418,375 @@ function drawChart(canvas, hourly) {
       ctx.fillText(`${String(d.getHours()).padStart(2, '0')}:00`, x + bw / 2, padT + ih + 5);
     }
   }
+}
+
+/* ================= Pemakaian (usage per provider) ================= */
+
+const SERIES_SLOTS = 8;
+state.usage = null;
+state.usageRange = store.get('zrp_usage_range') || '24h';
+state.usageMetric = store.get('zrp_usage_metric') || 'requests';
+state.usageModelPool = '';
+
+/** Color follows the provider, never its rank: live pools take slots by id, the rest fold to "Lainnya". */
+function providerColors(providers) {
+  const map = new Map();
+  const live = providers.filter((p) => !p.deleted).sort((a, b) => a.pool_id - b.pool_id);
+  live.forEach((p, i) => map.set(p.pool_id, i < SERIES_SLOTS ? `var(--series-${i + 1})` : 'var(--series-other)'));
+  for (const p of providers) if (!map.has(p.pool_id)) map.set(p.pool_id, 'var(--series-other)');
+  return map;
+}
+
+const fmtMs = (ms) => (ms >= 1000 ? `${(ms / 1000).toLocaleString('id-ID', { maximumFractionDigits: 1 })} dtk` : `${fmtInt(ms)} ms`);
+
+function bucketLabel(ts, bucketMs, long = false) {
+  const d = new Date(ts);
+  if (bucketMs < 86400000) {
+    const h = `${String(d.getHours()).padStart(2, '0')}:00`;
+    return long ? `${d.toLocaleDateString('id-ID', { day: 'numeric', month: 'short' })}, ${h}–${String((d.getHours() + 1) % 24).padStart(2, '0')}:00` : h;
+  }
+  return d.toLocaleDateString('id-ID', long ? { weekday: 'short', day: 'numeric', month: 'short' } : { day: 'numeric', month: 'short' });
+}
+
+async function loadUsage() {
+  try {
+    const u = await api(`/usage?range=${state.usageRange}&tz=${new Date().getTimezoneOffset()}`);
+    state.usage = u;
+    renderUsage();
+  } catch (e) {
+    handleErr(e);
+  }
+}
+
+function renderUsage() {
+  const u = state.usage;
+  $$('#usage-range .seg-btn').forEach((b) => b.classList.toggle('active', b.dataset.range === state.usageRange));
+  $$('#usage-metric .seg-btn').forEach((b) => b.classList.toggle('active', b.dataset.metric === state.usageMetric));
+  if (!u) return;
+  const t = u.totals;
+  const rangeName = { today: 'hari ini', '24h': '24 jam terakhir', '7d': '7 hari terakhir', '30d': '30 hari terakhir' }[u.range];
+  $('#usage-period').textContent = `${fmtTime(u.since)} – sekarang`;
+  $('#u-req').textContent = fmtInt(t.requests);
+  $('#u-req-sub').textContent = rangeName;
+  $('#u-tok').textContent = fmtCompact(t.total_tokens);
+  $('#u-tok-sub').textContent = `${fmtCompact(t.input_tokens)} in · ${fmtCompact(t.output_tokens)} out`;
+  $('#u-cache').textContent = fmtPct(t.cache_hit_rate);
+  $('#u-cache-sub').textContent = `${fmtCompact(t.cached_tokens)} token dari cache`;
+  $('#u-err').textContent = fmtPct(t.error_rate);
+  $('#u-err-sub').textContent = `${fmtInt(t.errors)} request gagal`;
+  $('#u-lat').textContent = t.requests ? fmtMs(t.avg_latency_ms) : '–';
+
+  const colors = providerColors(u.providers);
+  renderUsageChart(u, colors);
+  renderUsageProviders(u, colors);
+  renderUsageModels(u, colors);
+  renderUsageGateways(u, colors);
+}
+
+/** Series shown in the chart: providers with data, slot order; providers beyond 8 slots fold into "Lainnya". */
+function chartSeries(u, colors) {
+  const metric = state.usageMetric;
+  const withData = u.providers.filter((p) => p.requests > 0);
+  const own = [];
+  const other = { key: 'other', name: 'Lainnya', color: 'var(--series-other)', values: u.buckets.map(() => 0), members: [] };
+  for (const p of withData.sort((a, b) => a.pool_id - b.pool_id)) {
+    const c = colors.get(p.pool_id);
+    if (c === 'var(--series-other)') {
+      other.members.push(p.name);
+      p.series[metric].forEach((v, i) => { other.values[i] += v; });
+    } else {
+      own.push({ key: p.pool_id, name: p.name, slug: p.slug, color: c, values: p.series[metric] });
+    }
+  }
+  if (other.members.length) own.push(other);
+  return own;
+}
+
+function niceMax(v) {
+  if (v <= 4) return 4;
+  const pow = 10 ** Math.floor(Math.log10(v));
+  for (const m of [1, 2, 2.5, 5, 10]) if (m * pow >= v) return m * pow;
+  return 10 * pow;
+}
+
+function renderUsageChart(u, colors) {
+  const wrap = $('#u-chart');
+  const series = chartSeries(u, colors);
+  const metric = state.usageMetric;
+  $('#u-chart-title').textContent = metric === 'tokens' ? 'Token per Provider' : 'Requests per Provider';
+
+  // legend (always for >= 2 series; names via textContent)
+  const legend = $('#u-legend');
+  legend.textContent = '';
+  if (series.length >= 2) {
+    for (const sr of series) {
+      const it = document.createElement('span');
+      it.className = 'legend-item';
+      const sw = document.createElement('span');
+      sw.className = 'swatch';
+      sw.style.background = sr.color;
+      it.append(sw, document.createTextNode(sr.name));
+      if (sr.members) it.title = sr.members.join(', ');
+      legend.append(it);
+    }
+  }
+
+  const n = u.buckets.length;
+  const totals = u.buckets.map((_, i) => series.reduce((a, sr) => a + (sr.values[i] || 0), 0));
+  const max = Math.max(...totals, 0);
+  wrap.textContent = '';
+  if (!max) {
+    const e = document.createElement('div');
+    e.className = 'empty-msg';
+    e.textContent = 'Belum ada pemakaian di rentang ini.';
+    wrap.append(e);
+    renderChartTable(u, series);
+    return;
+  }
+
+  const W = Math.max(280, wrap.clientWidth || 800);
+  const H = 260;
+  const padL = 48, padR = 8, padT = 10, padB = 26;
+  const iw = W - padL - padR;
+  const ih = H - padT - padB;
+  const yMax = niceMax(max);
+  const y = (v) => padT + ih - (v / yMax) * ih;
+  const step = iw / n;
+  const barW = Math.max(3, Math.min(28, step * 0.62));
+  const GAP = 2;
+  const NS = 'http://www.w3.org/2000/svg';
+  const el = (tag, attrs) => {
+    const node = document.createElementNS(NS, tag);
+    for (const [k, v] of Object.entries(attrs)) node.setAttribute(k, v);
+    return node;
+  };
+  const svg = el('svg', { viewBox: `0 0 ${W} ${H}`, role: 'img', 'aria-label': `${$('#u-chart-title').textContent}, ${n} periode` });
+
+  const grid = el('g', { class: 'grid axis' });
+  for (let i = 0; i <= 4; i++) {
+    const v = (yMax * i) / 4;
+    const yy = y(v);
+    grid.append(el('line', { x1: padL, x2: W - padR, y1: yy, y2: yy }));
+    const tx = el('text', { x: padL - 8, y: yy + 4, 'text-anchor': 'end' });
+    tx.textContent = v >= 10000 ? fmtCompact(v) : fmtInt(v);
+    grid.append(tx);
+  }
+  svg.append(grid);
+
+  const every = Math.max(1, Math.ceil(n / Math.max(2, Math.floor(iw / 64))));
+  const xAxis = el('g', { class: 'axis' });
+  for (let i = 0; i < n; i += every) {
+    const tx = el('text', { x: padL + step * i + step / 2, y: H - 8, 'text-anchor': 'middle' });
+    tx.textContent = bucketLabel(u.buckets[i], u.bucket_ms);
+    xAxis.append(tx);
+  }
+  svg.append(xAxis);
+
+  const roundTop = (x, yTop, w, h, r) => {
+    r = Math.min(r, w / 2, h);
+    return `M${x},${yTop + h}V${yTop + r}Q${x},${yTop} ${x + r},${yTop}H${x + w - r}Q${x + w},${yTop} ${x + w},${yTop + r}V${yTop + h}Z`;
+  };
+
+  const cols = [];
+  for (let i = 0; i < n; i++) {
+    const g = el('g', { class: 'col' });
+    const x = padL + step * i + (step - barW) / 2;
+    let base = 0;
+    const segs = series.filter((sr) => sr.values[i] > 0);
+    segs.forEach((sr, k) => {
+      const v = sr.values[i];
+      const top = y(base + v);
+      const bottom = y(base);
+      let h = bottom - top;
+      if (k > 0) h -= GAP; // 2px surface gap between stacked segments
+      if (h > 0.5) {
+        const isTop = k === segs.length - 1;
+        g.append(isTop
+          ? el('path', { d: roundTop(x, top, barW, h, 4), fill: sr.color })
+          : el('rect', { x, y: top, width: barW, height: h, fill: sr.color }));
+      }
+      base += v;
+    });
+    svg.append(g);
+    cols.push(g);
+  }
+
+  // hit targets: the whole column slot, bigger than the bar; keyboard focusable
+  const tip = $('#u-tip');
+  const show = (i, cx, cy) => {
+    cols.forEach((c, j) => c.classList.toggle('hot', j === i));
+    wrap.classList.add('hovering');
+    tip.textContent = '';
+    const head = document.createElement('div');
+    head.className = 't-head';
+    head.textContent = bucketLabel(u.buckets[i], u.bucket_ms, true);
+    tip.append(head);
+    const rows = series.map((sr) => [sr, sr.values[i] || 0]).filter(([, v]) => v > 0).sort((a, b) => b[1] - a[1]);
+    for (const [sr, v] of rows) {
+      const r = document.createElement('div');
+      r.className = 't-row';
+      const k = document.createElement('span');
+      k.className = 't-key';
+      k.style.background = sr.color;
+      const val = document.createElement('span');
+      val.className = 't-val';
+      val.textContent = fmtInt(v);
+      const nm = document.createElement('span');
+      nm.className = 't-name';
+      nm.textContent = sr.name;
+      r.append(k, val, nm);
+      tip.append(r);
+    }
+    const tot = document.createElement('div');
+    tot.className = 't-total t-row';
+    const blank = document.createElement('span');
+    const tv = document.createElement('span');
+    tv.className = 't-val';
+    tv.textContent = fmtInt(totals[i]);
+    const tn = document.createElement('span');
+    tn.className = 't-name';
+    tn.textContent = metric === 'tokens' ? 'token total' : rows.length ? 'requests total' : 'tidak ada request';
+    tot.append(blank, tv, tn);
+    tip.append(tot);
+    tip.hidden = false;
+    const tw = tip.offsetWidth;
+    const th = tip.offsetHeight;
+    let left = cx + 14;
+    if (left + tw > window.innerWidth - 8) left = cx - tw - 14;
+    tip.style.left = `${Math.max(8, left)}px`;
+    tip.style.top = `${Math.min(window.innerHeight - th - 8, Math.max(8, cy - th / 2))}px`;
+  };
+  const hide = () => {
+    tip.hidden = true;
+    wrap.classList.remove('hovering');
+    cols.forEach((c) => c.classList.remove('hot'));
+  };
+  for (let i = 0; i < n; i++) {
+    const hit = el('rect', { class: 'hit', x: padL + step * i, y: padT, width: step, height: ih, tabindex: '0' });
+    hit.setAttribute('aria-label', `${bucketLabel(u.buckets[i], u.bucket_ms, true)}: ${fmtInt(totals[i])}`);
+    hit.addEventListener('pointermove', (ev) => show(i, ev.clientX, ev.clientY));
+    hit.addEventListener('pointerleave', hide);
+    hit.addEventListener('focus', () => {
+      const r = hit.getBoundingClientRect();
+      show(i, r.right, r.top + r.height / 2);
+    });
+    hit.addEventListener('blur', hide);
+    svg.append(hit);
+  }
+  wrap.append(svg);
+  renderChartTable(u, series);
+}
+
+function renderChartTable(u, series) {
+  const box = $('#u-chart-table');
+  const table = document.createElement('table');
+  table.className = 'tbl u-tbl';
+  const thead = table.createTHead().insertRow();
+  const th0 = document.createElement('th');
+  th0.textContent = 'Periode';
+  thead.append(th0);
+  for (const sr of series) {
+    const th = document.createElement('th');
+    th.className = 'num';
+    th.textContent = sr.name;
+    thead.append(th);
+  }
+  const thT = document.createElement('th');
+  thT.className = 'num';
+  thT.textContent = 'Total';
+  thead.append(thT);
+  const tb = table.createTBody();
+  u.buckets.forEach((ts, i) => {
+    const row = tb.insertRow();
+    row.insertCell().textContent = bucketLabel(ts, u.bucket_ms, true);
+    let tot = 0;
+    for (const sr of series) {
+      const c = row.insertCell();
+      c.className = 'num';
+      c.textContent = fmtInt(sr.values[i] || 0);
+      tot += sr.values[i] || 0;
+    }
+    const c = row.insertCell();
+    c.className = 'num';
+    c.textContent = fmtInt(tot);
+  });
+  box.textContent = '';
+  box.append(table);
+}
+
+function provCell(name, slug, color, extra = '') {
+  return `<div class="prov-cell"><span class="swatch" style="background:${color}"></span>
+    <span><b>${esc(name)}</b> <span class="muted small mono">${esc(slug)}</span> ${extra}</span></div>`;
+}
+
+function renderUsageProviders(u, colors) {
+  const total = u.totals[state.usageMetric === 'tokens' ? 'total_tokens' : 'requests'] || 0;
+  const key = state.usageMetric === 'tokens' ? 'total_tokens' : 'requests';
+  const rows = [...u.providers].filter((p) => !p.deleted || p.requests).sort((a, b) => b[key] - a[key] || a.pool_id - b.pool_id);
+  $('#u-providers').innerHTML = rows.length ? rows.map((p) => {
+    const share = total ? p[key] / total : 0;
+    const color = colors.get(p.pool_id);
+    const fmt = p.api_format && p.api_format !== 'openai' ? `<span class="badge violet">${esc(p.api_format)}</span>` : '';
+    return `<tr class="${p.deleted ? '' : 'click'} ${p.requests ? '' : 'idle'}" ${p.deleted ? '' : `data-action="open-pool" data-id="${p.pool_id}"`}>
+      <td>${provCell(p.name, p.deleted ? '' : `/${p.slug}`, color, fmt)}</td>
+      <td class="num">${fmtInt(p.requests)}</td>
+      <td><div class="share"><div class="share-track"><div class="share-fill" style="width:${(share * 100).toFixed(1)}%;background:${color}"></div></div>
+        <span class="share-pct">${fmtPct(share)}</span></div></td>
+      <td class="num">${fmtCompact(p.input_tokens)}</td>
+      <td class="num">${fmtCompact(p.output_tokens)}</td>
+      <td class="num">${p.input_tokens ? fmtPct(p.cache_hit_rate) : '–'}</td>
+      <td class="num ${p.errors ? 'bad' : ''}">${p.requests ? `${fmtPct(p.error_rate)} <span class="muted small">(${fmtInt(p.errors)})</span>` : '–'}</td>
+      <td class="num">${p.requests ? fmtMs(p.avg_latency_ms) : '–'}</td>
+    </tr>`;
+  }).join('') : '<tr><td colspan="8" class="empty">Belum ada pool.</td></tr>';
+}
+
+function renderUsageModels(u, colors) {
+  const sel = $('#u-model-pool');
+  const used = [...new Map(u.models.map((m) => [m.pool_id, m])).keys()];
+  const opts = `<option value="">Semua provider</option>` + u.providers.filter((p) => used.includes(p.pool_id))
+    .map((p) => `<option value="${p.pool_id}">${esc(p.name)}</option>`).join('');
+  sel.innerHTML = opts;
+  if (![...sel.options].some((o) => o.value === state.usageModelPool)) state.usageModelPool = '';
+  sel.value = state.usageModelPool;
+  const list = u.models.filter((m) => !state.usageModelPool || String(m.pool_id) === state.usageModelPool).slice(0, 50);
+  $('#u-models').innerHTML = list.length ? list.map((m) => `<tr>
+      <td><div class="prov-cell"><span class="swatch" style="background:${colors.get(m.pool_id)}"></span>
+        <span class="mono" title="${esc(`${m.slug}/${m.model}`)}"><span class="muted">${esc(m.slug)}/</span>${esc(m.model || '(tanpa model)')}</span></div></td>
+      <td class="num">${fmtInt(m.requests)}</td>
+      <td class="num">${fmtCompact(m.total_tokens)}</td>
+      <td class="num ${m.errors ? 'bad' : ''}">${m.errors ? fmtInt(m.errors) : '–'}</td>
+    </tr>`).join('') : '<tr><td colspan="4" class="empty">Belum ada data.</td></tr>';
+}
+
+function renderUsageGateways(u, colors) {
+  const list = u.gateway_keys;
+  $('#u-gateways').innerHTML = list.length ? list.map((g) => {
+    const scope = g.scope === 'all' ? '<span class="badge blue">semua pool</span>' : g.scope ? `<span class="badge gray">${esc(g.scope)}</span>` : '';
+    const mix = g.per_pool.map((pp) => `<span style="flex:${pp.requests};background:${colors.get(pp.pool_id)}" title="${esc(pp.slug)}: ${fmtInt(pp.requests)} request"></span>`).join('');
+    const labels = g.per_pool.slice(0, 4).map((pp) => `${esc(pp.slug)} ${fmtInt(pp.requests)}`).join(' · ') + (g.per_pool.length > 4 ? ` · +${g.per_pool.length - 4}` : '');
+    return `<tr>
+      <td><b>${esc(g.name)}</b> ${scope}</td>
+      <td class="num">${fmtInt(g.requests)}</td>
+      <td><div class="mix">${mix}</div><div class="mix-labels">${labels}</div></td>
+    </tr>`;
+  }).join('') : '<tr><td colspan="3" class="empty">Belum ada data.</td></tr>';
+}
+
+function usageCsv() {
+  const u = state.usage;
+  if (!u) return;
+  const q = (v) => `"${String(v ?? '').replace(/"/g, '""')}"`;
+  const lines = [['bagian', 'provider', 'model', 'requests', 'errors', 'input_tokens', 'output_tokens', 'cached_tokens', 'avg_latency_ms'].join(',')];
+  for (const p of u.providers) lines.push(['provider', p.slug, '', p.requests, p.errors, p.input_tokens, p.output_tokens, p.cached_tokens, p.avg_latency_ms].map(q).join(','));
+  for (const m of u.models) lines.push(['model', m.slug, m.model, m.requests, m.errors, m.input_tokens, m.output_tokens, m.cached_tokens, m.avg_latency_ms].map(q).join(','));
+  const blob = new Blob([lines.join('\n')], { type: 'text/csv;charset=utf-8' });
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(blob);
+  a.download = `pemakaian-${u.range}-${new Date().toISOString().slice(0, 10)}.csv`;
+  document.body.append(a);
+  a.click();
+  setTimeout(() => { URL.revokeObjectURL(a.href); a.remove(); }, 500);
 }
 
 /* ================= Pool ================= */
@@ -872,6 +1242,20 @@ document.addEventListener('click', (ev) => {
     case 'copy-model':
       copyText(btn, btn.dataset.model);
       break;
+    case 'usage-range':
+      state.usageRange = btn.dataset.range;
+      store.set('zrp_usage_range', state.usageRange);
+      renderUsage();
+      loadUsage();
+      break;
+    case 'usage-metric':
+      state.usageMetric = btn.dataset.metric;
+      store.set('zrp_usage_metric', state.usageMetric);
+      renderUsage();
+      break;
+    case 'usage-csv':
+      usageCsv();
+      break;
     case 'open-pool':
       selectPool(id);
       break;
@@ -976,6 +1360,12 @@ document.addEventListener('change', (ev) => {
   if (el.dataset.gwScope) {
     const v = el.value === '' ? null : Number(el.value);
     gwAction(`/gateway-keys/${el.dataset.gwScope}`, { method: 'PATCH', body: { pool_id: v } }, 'Akses gateway key diubah');
+    return;
+  }
+
+  if (el.id === 'u-model-pool') {
+    state.usageModelPool = el.value;
+    if (state.usage) renderUsageModels(state.usage, providerColors(state.usage.providers));
     return;
   }
 
@@ -1245,6 +1635,7 @@ function bootData() {
 function poll() {
   if (!state.user || document.visibilityState !== 'visible') return;
   if (state.section === 'ringkasan') refreshOverview();
+  else if (state.section === 'usage' && !$('#u-chart').classList.contains('hovering')) loadUsage();
   else if (state.section === 'pools' && typeof state.selectedPoolId === 'number') {
     loadPoolDetail();
     loadPools().then(renderPoolHeader);
@@ -1271,6 +1662,7 @@ window.addEventListener('resize', () => {
   resizeTimer = setTimeout(() => {
     if (state.stats) drawChart($('#chart'), state.stats.hourly ?? []);
     if (state.poolStats) drawChart($('#pd-chart'), state.poolStats.hourly ?? []);
+    if (state.usage && state.section === 'usage') renderUsageChart(state.usage, providerColors(state.usage.providers));
   }, 150);
 });
 

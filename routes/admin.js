@@ -196,6 +196,126 @@ function statsFor(poolId) {
   };
 }
 
+
+// ---- usage per provider -----------------------------------------------------------
+// Buckets are aligned to the viewer's local time (tz = minutes from Date#getTimezoneOffset).
+const HOUR = 3600_000;
+const DAY = 24 * HOUR;
+const USAGE_RANGES = {
+  today: { bucket: HOUR },
+  '24h': { span: DAY, bucket: HOUR },
+  '7d': { span: 7 * DAY, bucket: DAY },
+  '30d': { span: 30 * DAY, bucket: DAY },
+};
+const usageCols = `COUNT(*) AS requests,
+  COALESCE(SUM(CASE WHEN status >= 400 THEN 1 ELSE 0 END),0) AS errors,
+  COALESCE(SUM(input_tokens),0) AS input_tokens,
+  COALESCE(SUM(output_tokens),0) AS output_tokens,
+  COALESCE(SUM(cached_tokens),0) AS cached_tokens,
+  COALESCE(SUM(duration_ms),0) AS duration_ms`;
+const usageQuery = {
+  byPool: db.prepare(`SELECT pool_id, ${usageCols} FROM request_log WHERE ts >= @since GROUP BY pool_id`),
+  series: db.prepare(`
+    SELECT pool_id, CAST((ts - @origin) / @bucket AS INTEGER) AS b, COUNT(*) AS requests,
+           COALESCE(SUM(input_tokens + output_tokens),0) AS tokens
+    FROM request_log WHERE ts >= @since GROUP BY pool_id, b`),
+  byModel: db.prepare(`SELECT pool_id, model, ${usageCols} FROM request_log WHERE ts >= @since GROUP BY pool_id, model ORDER BY requests DESC LIMIT 200`),
+  byGateway: db.prepare(`SELECT gw_key_id, pool_id, ${usageCols} FROM request_log WHERE ts >= @since GROUP BY gw_key_id, pool_id`),
+};
+
+function usageRow(r) {
+  const input = r.input_tokens || 0;
+  return {
+    requests: r.requests || 0,
+    errors: r.errors || 0,
+    input_tokens: input,
+    output_tokens: r.output_tokens || 0,
+    cached_tokens: r.cached_tokens || 0,
+    total_tokens: input + (r.output_tokens || 0),
+    cache_hit_rate: input > 0 ? (r.cached_tokens || 0) / input : 0,
+    error_rate: r.requests ? (r.errors || 0) / r.requests : 0,
+    avg_latency_ms: r.requests ? Math.round((r.duration_ms || 0) / r.requests) : 0,
+  };
+}
+
+export function usageReport(range, tzMinutes) {
+  const cfg = USAGE_RANGES[range] || USAGE_RANGES['24h'];
+  const offset = (Number(tzMinutes) || 0) * 60_000; // local = utc - offset
+  const now = Date.now();
+  const startOfLocalDay = Math.floor((now - offset) / DAY) * DAY + offset;
+  const alignTo = (t, b) => Math.floor((t - offset) / b) * b + offset;
+  const since = range === 'today' ? startOfLocalDay : alignTo(now - cfg.span, cfg.bucket) + cfg.bucket;
+  const origin = since;
+  const bucket = cfg.bucket;
+  const nBuckets = Math.max(1, Math.ceil((now - origin + 1) / bucket));
+  const buckets = Array.from({ length: nBuckets }, (_, i) => origin + i * bucket);
+
+  const meta = new Map(stmt.listPools.all().map((p) => [p.id, p]));
+  const name = (id) => meta.get(id)?.name ?? '(pool dihapus)';
+  const slug = (id) => meta.get(id)?.slug ?? `#${id}`;
+
+  const providers = new Map();
+  const ensure = (id) => {
+    if (!providers.has(id)) {
+      const m = meta.get(id);
+      providers.set(id, {
+        pool_id: id, slug: slug(id), name: name(id), api_format: m?.api_format ?? null, deleted: !m,
+        ...usageRow({}), series: { requests: Array(nBuckets).fill(0), tokens: Array(nBuckets).fill(0) },
+      });
+    }
+    return providers.get(id);
+  };
+  for (const p of meta.values()) ensure(p.id); // show every pool, even idle ones
+  for (const r of usageQuery.byPool.all({ since })) Object.assign(ensure(r.pool_id), usageRow(r));
+  for (const r of usageQuery.series.all({ since, origin, bucket })) {
+    const i = Number(r.b);
+    if (i < 0 || i >= nBuckets) continue;
+    const p = ensure(r.pool_id);
+    p.series.requests[i] = r.requests;
+    p.series.tokens[i] = r.tokens;
+  }
+
+  const totals = usageRow(usageQuery.byPool.all({ since }).reduce((a, r) => {
+    for (const k of ['requests', 'errors', 'input_tokens', 'output_tokens', 'cached_tokens', 'duration_ms']) a[k] = (a[k] || 0) + (r[k] || 0);
+    return a;
+  }, {}));
+
+  const gwNames = new Map(stmt.listGateway.all().map((g) => [g.id, g]));
+  const gateways = new Map();
+  for (const r of usageQuery.byGateway.all({ since })) {
+    const id = r.gw_key_id;
+    if (!gateways.has(id)) {
+      const g = gwNames.get(id);
+      gateways.set(id, {
+        gw_key_id: id,
+        name: g ? g.name || '(tanpa nama)' : id == null ? '(tanpa key)' : '(key dihapus)',
+        scope: g ? (g.pool_id == null ? 'all' : slug(g.pool_id)) : null,
+        ...usageRow({}),
+        _acc: {},
+        per_pool: [],
+      });
+    }
+    const g = gateways.get(id);
+    for (const k of ['requests', 'errors', 'input_tokens', 'output_tokens', 'cached_tokens', 'duration_ms']) g._acc[k] = (g._acc[k] || 0) + (r[k] || 0);
+    g.per_pool.push({ pool_id: r.pool_id, slug: slug(r.pool_id), requests: r.requests, total_tokens: (r.input_tokens || 0) + (r.output_tokens || 0) });
+  }
+  const gatewayList = [...gateways.values()].map(({ _acc, ...g }) => ({
+    ...g, ...usageRow(_acc), per_pool: g.per_pool.sort((a, b) => b.requests - a.requests),
+  })).sort((a, b) => b.requests - a.requests);
+
+  return {
+    range: USAGE_RANGES[range] ? range : '24h',
+    since,
+    until: now,
+    bucket_ms: bucket,
+    buckets,
+    totals,
+    providers: [...providers.values()].sort((a, b) => a.pool_id - b.pool_id),
+    models: usageQuery.byModel.all({ since }).map((r) => ({ pool_id: r.pool_id, slug: slug(r.pool_id), model: r.model, ...usageRow(r) })),
+    gateway_keys: gatewayList,
+  };
+}
+
 // ---- routes -------------------------------------------------------------------
 
 export function registerAdminRoutes(app) {
@@ -474,6 +594,16 @@ export function registerAdminRoutes(app) {
       else setSetting('default_pool_id', String(Number(b.default_pool_id)));
     }
     return { ok: true };
+  });
+
+  // ---- usage per provider ---------------------------------------------------------
+  // GET /admin/api/usage?range=today|24h|7d|30d&tz=<minutes, Date#getTimezoneOffset>
+  app.get('/admin/api/usage', async (request, reply) => {
+    const { range = '24h', tz = '0' } = request.query || {};
+    if (!USAGE_RANGES[range]) return bad(reply, 'range: today | 24h | 7d | 30d');
+    const t = Number(tz);
+    if (!Number.isFinite(t) || Math.abs(t) > 14 * 60) return bad(reply, 'tz: menit offset (-840..840)');
+    return usageReport(range, t);
   });
 
   // ---- stats -------------------------------------------------------------------

@@ -18,6 +18,7 @@ Bahasa UI dashboard: **Indonesia**. Komentar kode: Inggris ringkas.
 | DB_PATH | ./data/zro-pool.db | Lokasi file SQLite |
 | TRUST_PROXY | (kosong) | Set `1` kalau di belakang reverse proxy |
 | LOG_LEVEL | info | Log level pino |
+| LOG_RETENTION_DAYS | 30 | Retensi request_log (hari) |
 
 ## Semantik inti
 - **Pool** (tabel `pools`): `slug` (`^[a-z0-9][a-z0-9_-]{0,39}$`, bukan `v1/admin/api/healthz`), `name`, `base_url` (termasuk path versi, mis. `https://openrouter.ai/api/v1`; target = base_url + bagian path setelah `/v1`), `api_format` (`openai` | `anthropic` | `gemini` | `generic`), `auth_style` (`bearer` | `header` | `query`) + `auth_name` (nama header / query param; default per format: anthropic `header x-api-key`, gemini `header x-goog-api-key`, lainnya `bearer`), `enabled`, `routing_mode`, `queue_timeout_ms`, `failback`, `model_patterns` (glob `*`/`?`, per baris/koma, case-insensitive), cache daftar model. Semua setting routing di bawah berlaku **per pool**. Key upstream, sesi affinity (hash termasuk pool id), dan `request_log` terikat ke pool (`pool_id`).
@@ -30,14 +31,14 @@ Bahasa UI dashboard: **Indonesia**. Komentar kode: Inggris ringkas.
 - **Concurrency per key**: `concurrency_limit` 1–100, default 5. Kalau SEMUA key penuh → request **antre FIFO maksimal `queue_timeout_ms`** (default 30000) → lewat itu ditolak 429 JSON.
 - **Streaming**: SSE di-passthrough byte-per-byte; inflight dilepas & usage dicatat saat stream selesai (scan best-effort field `usage` di chunk SSE).
 - Gateway key format: `zrp_` + 48 hex. Disimpan plaintext (perlu ditampilkan lagi di dashboard).
-- Retensi `request_log`: 7 hari (prune tiap 10 menit).
+- Retensi `request_log`: `LOG_RETENTION_DAYS` hari, default 30 (prune tiap 10 menit).
 
 ## Endpoint client (OpenAI-compatible)
 - `METHOD /v1/*` dan `METHOD /p/:slug/v1/*` → diteruskan ke `pool.base_url` + path setelah `/v1`, dengan auth upstream sesuai `auth_style`. Path yang keluar dari base path → 400.
 - Pemilihan pool:
   1. `/p/:slug/v1` → pool itu (404 kalau tidak ada; 403 kalau gateway key khusus pool lain).
   2. `/v1` + gateway key ber-`pool_id` → pool milik key.
-  3. `/v1` + master key (`pool_id` NULL): `GET /v1/models` → gabungan semua pool aktif `{id:"slug/model", owned_by:slug}`; selain itu dari `model` di body: prefix `slug/` → `model_patterns` → daftar model pool (cache 10 menit, refresh kalau basi) → pool default (`settings.default_pool_id`) → 400.
+  3. `/v1` + master key (`pool_id` NULL): `GET /v1/models` → gabungan semua pool aktif `{id:"slug/model", owned_by:slug}`; selain itu dari `model` di body: prefix `slug/` → `model_patterns` (tepat 1 pool cocok; >1 = ambigu) → daftar model pool (semua daftar basi di-refresh dulu; tepat 1 pool = pakai, >1 = ambigu) → pool default (`settings.default_pool_id`) → 400. Ambigu → 400 `{error:{message, type:"invalid_request_error", code:"ambiguous_model", candidates:["slug/model", ...]}}`.
 - Kalau `model` diawali `slug/` milik pool terpilih, prefix dibuang dan body di-serialize ulang; selain itu body diteruskan **byte-identik** (penting untuk prefix cache).
 - Pool nonaktif → 503 `pool_disabled`; pool tanpa key aktif → 503 `no_upstream_key`.
 - Header response `x-zro-pool: {slug}`.
@@ -70,6 +71,7 @@ Auth: cookie `zrp_admin` (dashboard) **atau** `Authorization: Bearer zra_...` (t
 - Key upstream: `GET /admin/api/keys[?pool_id=]` → `{keys:[{id, pool_id, label, key_masked, enabled, status, concurrency_limit, inflight, cooldown_remaining_ms, last_error, error_count, total_requests, total_input_tokens, total_output_tokens, total_cached_tokens, cache_hit_rate, last_used_at}]}`; `POST /admin/api/keys` `{keys, label, pool_id?}` (default pool kalau kosong); `PATCH /admin/api/keys/:id` `{concurrency_limit?, enabled?, label?}`; `DELETE /admin/api/keys/:id`; `POST /admin/api/keys/:id/reset`.
 - Gateway key: `GET /admin/api/gateway-keys` → `{keys:[{id, key, name, enabled, pool_id, pool_slug, pool_name, scope:"all"|"pool", total_requests, created_at}]}`; `POST` `{name, pool_id: null|id}` → `{id, key, pool_id}`; `PATCH /:id` `{enabled?, name?, pool_id?}`; `DELETE /:id`.
 - `GET /admin/api/settings` → `{default_pool_id, version}`; `PATCH` `{default_pool_id: id|null}`.
+- `GET /admin/api/usage?range=today|24h|7d|30d&tz=<menit Date#getTimezoneOffset>` → `{range, since, until, bucket_ms, buckets:[ts], totals, providers:[{pool_id, slug, name, api_format, deleted, requests, errors, input_tokens, output_tokens, cached_tokens, total_tokens, cache_hit_rate, error_rate, avg_latency_ms, series:{requests:[], tokens:[]}}], models:[{pool_id, slug, model, ...angka sama}], gateway_keys:[{gw_key_id, name, scope:"all"|slug, ...angka, per_pool:[{pool_id, slug, requests, total_tokens}]}]}`. Bucket per jam (today/24h) atau per hari (7d/30d), sejajar zona waktu klien.
 - `GET /admin/api/stats[?pool_id=]` →
 ```json
 {

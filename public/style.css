@@ -559,3 +559,68 @@ textarea { resize: vertical; }
 .auth-row input { flex: 1; min-width: 0; }
 .auth-row input[hidden] { display: none !important; }
 .badge.violet { background: rgba(167, 139, 250, 0.16); color: #c4b5fd; }
+
+/* =====================================================================
+   Pemakaian (usage) — categorical palette validated on --panel/--panel-2
+   ===================================================================== */
+:root {
+  --series-1: #338ced; --series-2: #e76624; --series-3: #00a888; --series-4: #d28e05;
+  --series-5: #e24d8b; --series-6: #0aac23; --series-7: #9887ef; --series-8: #eb6263;
+  --series-other: #64748b;
+}
+.usage-toolbar { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; }
+.usage-toolbar .usage-csv { margin-left: auto; }
+.seg { display: inline-flex; background: var(--panel); border: 1px solid var(--border); border-radius: 999px; padding: 3px; }
+.seg-btn {
+  appearance: none; font: inherit; font-weight: 600; font-size: 13px; color: var(--muted);
+  background: transparent; border: 0; border-radius: 999px; padding: 5px 12px; cursor: pointer; white-space: nowrap;
+}
+.seg-btn:hover { color: var(--text); }
+.seg-btn.active { color: #cfe0ff; background: var(--accent-soft); }
+.seg-btn:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+
+.legend { display: flex; flex-wrap: wrap; gap: 6px 14px; font-size: 12.5px; color: var(--muted); }
+.legend-item { display: inline-flex; align-items: center; gap: 6px; white-space: nowrap; }
+.swatch { width: 10px; height: 10px; border-radius: 3px; display: inline-block; flex: 0 0 auto; }
+
+.u-chart { position: relative; margin-top: 10px; min-height: 260px; }
+.u-chart svg { display: block; width: 100%; height: 260px; overflow: visible; }
+.u-chart .grid line { stroke: rgba(148, 163, 184, 0.12); }
+.u-chart .axis text { fill: var(--muted); font-size: 11px; }
+.u-chart .col { transition: opacity 0.12s; }
+.u-chart.hovering .col:not(.hot) { opacity: 0.45; }
+.u-chart .hit { fill: transparent; cursor: default; }
+.u-chart .hit:focus { outline: none; }
+.u-chart .hit:focus-visible { stroke: var(--accent); stroke-width: 1.5; }
+.u-chart .empty-msg { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center; color: var(--muted); }
+
+.u-tip {
+  position: fixed; z-index: 50; pointer-events: none; min-width: 180px; max-width: 280px;
+  background: #0b1220; border: 1px solid var(--border); border-radius: 8px; padding: 8px 10px;
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.45); font-size: 12.5px;
+}
+.u-tip .t-head { color: var(--muted); margin-bottom: 4px; }
+.u-tip .t-row { display: grid; grid-template-columns: 12px auto 1fr; align-items: center; gap: 6px; }
+.u-tip .t-key { width: 12px; height: 2px; border-radius: 1px; }
+.u-tip .t-val { font-weight: 700; color: var(--text); font-variant-numeric: tabular-nums; }
+.u-tip .t-name { color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.u-tip .t-total { border-top: 1px solid var(--border-soft); margin-top: 4px; padding-top: 4px; }
+
+.u-table-toggle { margin-top: 10px; }
+.u-table-toggle summary { cursor: pointer; color: var(--muted); font-size: 12.5px; }
+.u-tbl .num { text-align: right; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.u-tbl tbody tr.click { cursor: pointer; }
+.u-tbl tbody tr.idle td { color: var(--muted); }
+.prov-cell { display: flex; align-items: center; gap: 8px; min-width: 0; }
+.prov-cell .mono { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.share { display: flex; align-items: center; gap: 8px; min-width: 120px; }
+.share-track { flex: 1; height: 6px; background: var(--panel-2); border-radius: 3px; overflow: hidden; }
+.share-fill { height: 100%; border-radius: 3px; }
+.share-pct { font-variant-numeric: tabular-nums; color: var(--muted); font-size: 12px; min-width: 42px; text-align: right; }
+.mix { display: flex; height: 8px; min-width: 120px; gap: 2px; border-radius: 3px; overflow: hidden; }
+.mix span { display: block; height: 100%; min-width: 2px; }
+.mix-labels { color: var(--muted); font-size: 11.5px; margin-top: 3px; }
+.u-grid { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); }
+@media (max-width: 900px) { .u-grid { grid-template-columns: minmax(0, 1fr); } }
+@media (max-width: 720px) { .usage-toolbar .usage-csv { margin-left: 0; } }
+.u-tbl td.bad { color: #fca5a5; }
